@@ -29,13 +29,7 @@ from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
 
-# 插件里统一用 AstrBot 的 logger；单独跑脚本（无 astrbot 环境）时才回退到内置 logging
-try:
-    from astrbot.api import logger
-except Exception:  # noqa: BLE001
-    import logging
-
-    logger = logging.getLogger("astrbot_plugin_breeze_tts.launcher")
+from astrbot.api import logger
 
 # 子进程标志：不弹控制台窗口；独立进程组，Ctrl+C 不会连带杀掉
 CREATE_NO_WINDOW = 0x08000000
