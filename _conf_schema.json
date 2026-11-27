@@ -72,8 +72,7 @@
     "items": {
       "split_enabled": {
         "type": "bool",
-        "description": "启用分段合成",
-        "hint": "超过「分段阈值」时按句号切分、段间停顿；短回复仍整段合成。",
+        "description": "启用分段合成(可能会出现分段前后2句语气音色不一致，介意勿开)",
         "default": true
       },
       "split_min_chars": {

@@ -125,35 +125,114 @@ def _as_float(value, default: float, lo: float, hi: float) -> float:
         return default
 
 
-SENT_SPLIT = re.compile(r"(?<=[。！？!?])")
-COMMA_SPLIT = re.compile(r"(?<=[，,、；;：:])")
+SENT_END_CHARS = "。！？!?…"
+LIST_START = re.compile(r"^(?:[-*•]|\d+[.、)]|[一二三四五六七八九十]+、)")
+
+
+def _normalize_tts_text(text: str) -> str:
+    """换行默认归一化：单换行→逗号，空行→句号；分段开关不影响这一步。"""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    def blank_repl(match):
+        before = text[: match.start()].rstrip()
+        if before and before[-1] in SENT_END_CHARS:
+            return ""
+        return "。"
+
+    text = re.sub(r"[ \t]*\n(?:[ \t]*\n)+[ \t]*", blank_repl, text)
+
+    out = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch != "\n":
+            out.append(ch)
+            i += 1
+            continue
+
+        prev = ""
+        for c in reversed(out):
+            if not c.isspace():
+                prev = c
+                break
+        nxt = ""
+        j = i + 1
+        while j < len(text) and text[j].isspace():
+            j += 1
+        if j < len(text):
+            nxt = text[j]
+
+        if prev in SENT_END_CHARS or prev in "，,；;：:":
+            pass
+        elif nxt in SENT_END_CHARS or nxt in "，,；;：:":
+            pass
+        else:
+            out.append("，")
+        i += 1
+
+    return "".join(out).strip().lstrip("。，,；;：:")
 
 
 def split_for_tts(text: str, max_chars: int = 30) -> list[str]:
-    """按句末标点切分；单句过长退到逗号；无标点则按字数硬切。"""
-    parts = [p for p in SENT_SPLIT.split(text or "") if p.strip()]
-    segs: list[str] = []
-    cur = ""
-    for part in parts:
-        pieces = [part]
-        if len(part) > max_chars:
-            pieces = [s for s in COMMA_SPLIT.split(part) if s.strip()]
-        for piece in pieces:
-            while len(piece) > max_chars:
-                if cur.strip():
-                    segs.append(cur)
-                    cur = ""
-                segs.append(piece[:max_chars])
-                piece = piece[max_chars:]
-            if cur and len(cur) + len(piece) <= max_chars:
-                cur += piece
-            else:
-                if cur.strip():
-                    segs.append(cur)
-                cur = piece
-    if cur.strip():
-        segs.append(cur)
-    return [s for s in segs if s.strip()]
+    """换行/空行/列表项都是硬边界；块内按句末、逗号切，绝不按字数硬切。"""
+    text = _normalize_tts_text(text)
+    if not text:
+        return []
+
+    blocks = [b.strip() for b in text.split("\n") if b.strip()]
+    result: list[str] = []
+
+    for block in blocks:
+        local: list[str] = []
+
+        def push(piece: str) -> None:
+            piece = (piece or "").strip()
+            if not piece:
+                return
+            if local and len(piece) < 10 and len(local[-1]) + len(piece) <= max_chars + 10:
+                local[-1] = local[-1] + piece
+                return
+            local.append(piece)
+
+        parts = [p for p in re.split(r"(?<=[。！？!?…])", block) if p.strip()]
+        for part in parts:
+            part = part.strip()
+            if not part:
+                continue
+            if len(part) <= max_chars:
+                push(part)
+                continue
+
+            pieces = [s for s in re.split(r"(?<=[，,、；;：:])", part) if s.strip()]
+            if len(pieces) <= 1:
+                push(part)
+                continue
+
+            cur = ""
+            for piece in pieces:
+                piece = piece.strip()
+                if not piece:
+                    continue
+                if len(piece) > max_chars:
+                    if cur:
+                        push(cur)
+                        cur = ""
+                    push(piece)
+                elif cur and len(cur) + len(piece) <= max_chars:
+                    cur += piece
+                else:
+                    if cur:
+                        push(cur)
+                    cur = piece
+            if cur:
+                push(cur)
+
+        if len(local) >= 2 and len(local[-1]) < 10 and len(local[-2]) + len(local[-1]) <= max_chars + 10:
+            local[-2] = local[-2] + local[-1]
+            local.pop()
+        result.extend(local)
+
+    return [s for s in result if s.strip()]
 
 
 def _group_get(cfg, key: str, default=None):
@@ -754,6 +833,7 @@ class BreezeTTSPlugin(Star):
 
     async def synth_wav(self, text: str, instruction: str, cfg: float):
         """按配置分段合成；短文本直接整段。"""
+        text = _normalize_tts_text(text)
         segments = (
             split_for_tts(text, self.split_max_chars)
             if self.split_enabled and len(text) > self.split_min_chars
@@ -973,6 +1053,8 @@ class BreezeTTSPlugin(Star):
             return
 
         content, style = split_style_prefix(raw)
+        # /tts 命令参数里的换行常被上层折成空格；中文之间的空格按原换行处理
+        content = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "，", content)
         if not content:
             yield event.plain_result(USAGE_TTS)
             return
