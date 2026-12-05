@@ -8,164 +8,253 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <span class="logo">♪</span>
-        <div>
-          <h1>Breeze TTS 服务控制</h1>
-          <p class="subtitle" id="subtitle">正在读取状态…</p>
-        </div>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">♪</span>
+      <div>
+        <h1>Breeze TTS 服务控制</h1>
+        <p class="subtitle" id="subtitle">正在读取状态…</p>
       </div>
-      <div class="toolbar">
-        <span class="pill" id="state-pill"><i class="dot"></i><span id="state-text">未知</span></span>
-        <button type="button" class="ghost" id="refresh-btn">刷新</button>
+    </div>
+    <div class="toolbar">
+      <span class="pill" id="backend-pill">—</span>
+      <span class="pill" id="state-pill"><i class="dot"></i><span id="state-text">未知</span></span>
+      <button type="button" class="ghost" id="refresh-btn">刷新</button>
+    </div>
+  </header>
+
+  <div class="banner" id="banner" hidden></div>
+
+  <main>
+    <!-- ===================== 本地服务 ===================== -->
+    <article class="card" id="local-service-card">
+      <div class="card-head">
+        <h2>服务</h2>
+        <span class="muted" id="service-hint">—</span>
       </div>
-    </header>
 
-    <div class="banner" id="banner" hidden></div>
+      <div class="facts">
+        <div class="fact"><span class="k">端口</span><span class="v" id="fact-port">—</span></div>
+        <div class="fact"><span class="k">进程</span><span class="v" id="fact-pid">—</span></div>
+        <div class="fact"><span class="k">模型</span><span class="v" id="fact-model">—</span></div>
+      </div>
 
-    <main>
-      <article class="card">
-        <div class="card-head">
-          <h2>服务</h2>
-          <span class="muted" id="service-hint">—</span>
-        </div>
-
-        <div class="facts">
-          <div class="fact"><span class="k">端口</span><span class="v" id="fact-port">—</span></div>
-          <div class="fact"><span class="k">进程</span><span class="v" id="fact-pid">—</span></div>
-          <div class="fact"><span class="k">模型</span><span class="v" id="fact-model">—</span></div>
-        </div>
-
-        <div class="row">
-          <label class="field">
-            <span>启动参数</span>
-            <select id="model-select"></select>
-          </label>
-          <label class="field">
-            <span>音色</span>
-            <select id="voice-select"></select>
-          </label>
-        </div>
-
-        <div class="banner warn" id="args-warn" hidden></div>
-
-        <div class="row actions">
-          <button type="button" class="primary" id="start-btn">启动服务</button>
-          <button type="button" class="danger" id="stop-btn">关闭服务</button>
-          <button type="button" class="ghost" id="restart-btn">重启</button>
-        </div>
-
-        <p class="tip">
-          服务在后台运行，关掉本页也继续跑；想释放显存就点「关闭服务」。
-          模型目录、端口等设置请到 <strong>插件设置</strong> 里改。
-        </p>
-      </article>
-
-      <article class="card studio" id="studio-card" hidden>
-        <div class="card-head">
-          <h2>音色工作台</h2>
-          <span class="muted">本地音色库 · 克隆 · 试听</span>
-        </div>
-
-        <!-- 音色库 -->
-        <div class="voice-table-wrap">
-          <table class="voice-table">
-            <thead>
-              <tr>
-                <th style="width: 34%">音色</th>
-                <th style="width: 12%">时长</th>
-                <th>描述</th>
-                <th style="width: 25%"></th>
-              </tr>
-            </thead>
-            <tbody id="voice-body">
-              <tr><td colspan="4" class="muted">正在读取音色…</td></tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="divider"></div>
-
-        <!-- 克隆 -->
-        <h3 class="sub-head">克隆新音色</h3>
-        <p class="tip">
-          给一段 3~20 秒的干净人声（<strong>只支持 WAV</strong>），填上它说的每一个字，就能生成新音色。
-        </p>
-        <div class="row">
-          <label class="field">
-            <span>参考音频（WAV，≤10 MB）</span>
-            <input type="file" id="clone-file" accept=".wav,audio/wav" />
-          </label>
-          <label class="field">
-            <span>名称（英文 / 数字 / - / _）</span>
-            <input type="text" id="clone-name" placeholder="例如 fish-voice" />
-          </label>
-        </div>
+      <div class="row">
         <label class="field">
-          <span>这段音频里说的每一个字（必须逐字一致）</span>
-          <textarea id="clone-text" placeholder="例如：海风吹过甲板，我把月亮当成回家的路标。"></textarea>
+          <span>启动参数</span>
+          <select id="model-select"></select>
         </label>
         <label class="field">
-          <span>描述（可选，方便以后区分）</span>
-          <input type="text" id="clone-desc" placeholder="例如：温柔、偏慢、略带气声" />
+          <span>音色</span>
+          <select id="voice-select"></select>
         </label>
-        <div class="row actions">
-          <button type="button" class="ghost" id="clone-preview-btn">听一下原音频</button>
-          <button type="button" class="primary" id="clone-btn">克隆并保存</button>
-        </div>
+      </div>
 
-        <div class="divider"></div>
+      <div class="banner warn" id="args-warn" hidden></div>
 
-        <!-- 试听 -->
-        <h3 class="sub-head">试听</h3>
-        <p class="tip">给克隆好的音色调参数试听：换风格预设、改语速和音调，合成的结果不会动到插件设置，放心试。</p>
+      <div class="row actions">
+        <button type="button" class="primary" id="start-btn">启动服务</button>
+        <button type="button" class="danger" id="stop-btn">关闭服务</button>
+        <button type="button" class="ghost" id="restart-btn">重启</button>
+      </div>
+
+      <p class="tip">
+        服务在后台运行，关掉本页也继续跑；想释放显存就点「关闭服务」。
+        模型目录、端口等设置请到 <strong>插件设置</strong> 里改。
+      </p>
+    </article>
+
+    <!-- ===================== 云端服务 ===================== -->
+    <article class="card cloud-card" id="cloud-service-card" hidden>
+      <div class="card-head">
+        <h2 class="cloud-title">云端服务 <span class="mark">BREEZE BLUE</span></h2>
+        <span class="muted">不启动本地进程 · 不占显卡</span>
+      </div>
+
+      <div class="facts">
+        <div class="fact"><span class="k">API 地址</span><span class="v voice-id" id="cloud-api">—</span></div>
+        <div class="fact"><span class="k">认证</span><span class="v" id="cloud-key-state">—</span></div>
+        <div class="fact"><span class="k">当前音色</span><span class="v" id="cloud-current-voice">—</span></div>
+      </div>
+
+      <div class="row">
         <label class="field">
-          <span>文本</span>
-          <textarea id="preview-text">海面上的月光很亮，我想和你说一声晚安啦。</textarea>
+          <span>云端音色</span>
+          <select id="cloud-voice-select"></select>
+        </label>
+      </div>
+
+      <div class="cloud-actions">
+        <button type="button" class="primary" id="cloud-test-btn">测试连接</button>
+        <button type="button" class="ghost" id="cloud-refresh-btn">刷新音色</button>
+        <button type="button" class="ghost" id="cloud-library-link" data-url="https://breezeblue.ai/zh/voice-library">官方音色库</button>
+        <button type="button" class="ghost" id="cloud-clone-link" data-url="https://breezeblue.ai/zh/app/voice-clone">去克隆音色</button>
+      </div>
+
+      <p class="mini-note">
+        云端模式不会显示启动/关闭/重启和本地模型目录；切换后端保存后会自动重载插件。
+      </p>
+    </article>
+
+    <!-- ===================== 本地音色 ===================== -->
+    <article class="card studio" id="local-studio-card" hidden>
+      <div class="card-head">
+        <h2>音色工作台</h2>
+        <span class="muted">本地音色库 · 克隆 · 试听</span>
+      </div>
+
+      <div class="voice-table-wrap">
+        <table class="voice-table">
+          <thead>
+            <tr>
+              <th style="width: 34%">音色</th>
+              <th style="width: 12%">时长</th>
+              <th>描述</th>
+              <th style="width: 25%"></th>
+            </tr>
+          </thead>
+          <tbody id="voice-body">
+            <tr><td colspan="4" class="muted">正在读取音色…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="voice-pager" id="local-voice-pager">
+        <button type="button" class="ghost" id="local-first-btn">首页</button>
+        <button type="button" class="ghost" id="local-prev-btn">上一页</button>
+        <span class="muted" id="local-page-info">第 1 页</span>
+        <button type="button" class="ghost" id="local-next-btn">下一页</button>
+      </div>
+
+      <div class="divider"></div>
+
+      <h3 class="sub-head">克隆新音色</h3>
+      <p class="tip">
+        给一段 3~20 秒的干净人声（<strong>只支持 WAV</strong>），填上它说的每一个字，就能生成新音色。
+      </p>
+      <div class="row">
+        <label class="field">
+          <span>参考音频（WAV，≤10 MB）</span>
+          <input type="file" id="clone-file" accept=".wav,audio/wav" />
         </label>
         <label class="field">
-          <span>自定义语气指令（留空则使用下面的风格预设）</span>
-          <input type="text" id="preview-instruction" placeholder="例如：语速稍慢，语气温柔一点" />
+          <span>名称（英文 / 数字 / - / _）</span>
+          <input type="text" id="clone-name" placeholder="例如 fish-voice" />
         </label>
-        <div class="row">
-          <label class="field">
-            <span>风格预设</span>
-            <select id="preview-style"></select>
-          </label>
-          <label class="field">
-            <span>语速（-50 ~ 100，推荐 ±20 以内）</span>
-            <input type="number" id="preview-speed" min="-50" max="100" step="5" value="0" />
-          </label>
-          <label class="field">
-            <span>音调（-12 ~ +12 半音，推荐 ±4 以内）</span>
-            <input type="number" id="preview-pitch" min="-12" max="12" step="1" value="0" />
-          </label>
-        </div>
-        <div class="row actions preview-actions">
-          <label class="field voice-pick">
-            <span>音色</span>
-            <select id="preview-voice"></select>
-          </label>
-          <button type="button" class="primary" id="preview-btn">合成试听</button>
-        </div>
-        <div class="player" id="player" hidden>
-          <audio id="preview-audio" controls></audio>
-        </div>
-        <p class="tip download-hint" id="download-hint">
-          试听音频可下载：播放器右侧「⋮」→「下载」，默认存到本机「下载」文件夹。
-        </p>
+      </div>
+      <label class="field">
+        <span>这段音频里说的每一个字（必须逐字一致）</span>
+        <textarea id="clone-text" placeholder="例如：海风吹过甲板，我把月亮当成回家的路标。"></textarea>
+      </label>
+      <label class="field">
+        <span>描述（可选，方便以后区分）</span>
+        <input type="text" id="clone-desc" placeholder="例如：温柔、偏慢、略带气声" />
+      </label>
+      <div class="row actions">
+        <button type="button" class="ghost" id="clone-preview-btn">听一下原音频</button>
+        <button type="button" class="primary" id="clone-btn">克隆并保存</button>
+      </div>
 
-        <p class="tip studio-foot">
-          需要模型可视化或原始克隆面板？<a href="#" id="native-link">在浏览器中打开模型界面</a>
-        </p>
-      </article>
-    </main>
+      <p class="tip studio-foot">
+        需要模型可视化或原始克隆面板？<a href="#" id="native-link">在浏览器中打开模型界面</a>
+      </p>
+    </article>
 
-    <div class="toast" id="toast" hidden></div>
-  </div>
+    <!-- ===================== 云端音色 ===================== -->
+    <article class="card" id="cloud-voices-card" hidden>
+      <div class="card-head">
+        <h2 id="cloud-voices-heading">我的克隆音色</h2>
+        <span class="muted" id="cloud-voices-subtitle">我保存的克隆音色 · 只读</span>
+      </div>
 
-  <script src="app.js"></script>
+      <div class="voice-tabs" role="tablist" aria-label="云端音色库">
+        <button type="button" class="voice-tab on" data-cloud-type="personal">我的克隆音色</button>
+        <button type="button" class="voice-tab" data-cloud-type="default">官方音色库</button>
+      </div>
+
+      <div class="searchrow two">
+        <label class="field">
+          <span>搜索音色</span>
+          <input type="text" id="cloud-voice-search" placeholder="输入名称或 voice_id" />
+        </label>
+        <button type="button" class="ghost" id="cloud-voice-search-btn">搜索</button>
+      </div>
+
+      <div class="voice-table-wrap" style="margin-top: 14px;">
+        <table class="voice-table">
+          <thead>
+            <tr>
+              <th style="width: 34%">音色</th>
+              <th style="width: 30%">Voice ID</th>
+              <th style="width: 20%">来源</th>
+              <th style="width: 16%"></th>
+            </tr>
+          </thead>
+          <tbody id="cloud-voice-body">
+            <tr><td colspan="4" class="muted">正在读取云端音色…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="voice-pager" id="cloud-voice-pager">
+        <button type="button" class="ghost" id="cloud-first-btn">首页</button>
+        <button type="button" class="ghost" id="cloud-prev-btn">上一页</button>
+        <span class="muted" id="cloud-page-info">第 1 页</span>
+        <button type="button" class="ghost" id="cloud-next-btn">下一页</button>
+      </div>
+
+      <p class="mini-note">云端音色不在插件里克隆或删除；需要新音色请去 Breeze Blue 控制台创建。</p>
+    </article>
+
+    <!-- ===================== 试听（共用） ===================== -->
+    <article class="card" id="preview-card">
+      <div class="card-head">
+        <h2>试听</h2>
+        <span class="muted" id="preview-hint">与插件共用语气、语速、音调、音量</span>
+      </div>
+
+      <label class="field">
+        <span>文本</span>
+        <textarea id="preview-text">海面上的月光很亮，我想和你说一声晚安啦。</textarea>
+      </label>
+      <label class="field">
+        <span>自定义语气指令（留空则使用下面的风格预设）</span>
+        <input type="text" id="preview-instruction" placeholder="例如：语速稍慢，语气温柔一点" />
+      </label>
+      <div class="row">
+        <label class="field">
+          <span>风格预设</span>
+          <select id="preview-style"></select>
+        </label>
+        <label class="field">
+          <span>语速（0.5x ~ 2.0x，推荐 0.8~1.3）</span>
+          <input type="number" id="preview-speed" min="0.5" max="2.0" step="0.05" value="1.0" />
+        </label>
+        <label class="field">
+          <span>音调（-12 ~ +12 半音，推荐 ±4 以内）</span>
+          <input type="number" id="preview-pitch" min="-12" max="12" step="1" value="0" />
+        </label>
+      </div>
+      <div class="row actions preview-actions">
+        <label class="field voice-pick">
+          <span>音色</span>
+          <select id="preview-voice"></select>
+        </label>
+        <button type="button" class="primary" id="preview-btn">合成试听</button>
+      </div>
+      <div class="player" id="player" hidden>
+        <audio id="preview-audio" controls></audio>
+      </div>
+      <p class="tip download-hint" id="download-hint">
+        试听音频可下载：播放器右侧「⋮」→「下载」，默认存到本机「下载」文件夹。
+      </p>
+    </article>
+  </main>
+
+  <div class="toast" id="toast" hidden></div>
+</div>
+
+<script src="app.js"></script>
 </body>
 </html>

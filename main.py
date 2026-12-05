@@ -38,7 +38,9 @@ from astrbot.core.star.filter.command import GreedyStr
 from .service.gpu_probe import GpuProbe
 from .service.launcher import IS_WINDOWS, ServiceManager
 from .tts_api.breeze_api import BreezeTTSClient
+from .tts_api.cloud_api import BreezeCloudClient
 from .utils import audio_ops
+from .utils.secret_store import decrypt_secret, encrypt_secret, is_encrypted
 from .webapi import register_web_apis
 
 ZERO_WIDTH = "\u200b"
@@ -286,29 +288,86 @@ class BreezeTTSPlugin(Star):
         self.config = config
 
         self.enable_tts = _as_bool(cfg.get("enable_tts", True), True)
-        self.tts_probability = _as_int(cfg.get("tts_probability", 80), 80, 0, 100)
+        self.backend_name = str(cfg.get("backend") or "local").strip().lower()
+        self._tag = f"[BreezeTTS][{self.backend_name}]"
+        if self.backend_name not in ("local", "cloud"):
+            logger.warning(f"{self._tag} 未知 backend=%s，回退 local", self.backend_name)
+            self.backend_name = "local"
+            self._tag = f"[BreezeTTS][{self.backend_name}]"
+        cloud_cfg = cfg.get("cloud")
+        cloud_cfg = cloud_cfg if isinstance(cloud_cfg, dict) else {}
+        self.cloud_base_url = str(
+            cloud_cfg.get("base_url") or "https://api.breeze.blue/v1"
+        ).strip()
+        raw_key = str(cloud_cfg.get("api_key") or "").strip()
+        self.cloud_api_key = ""
+        if raw_key and is_encrypted(raw_key):
+            decrypted = decrypt_secret(raw_key)
+            if decrypted:
+                self.cloud_api_key = decrypted
+            else:
+                logger.warning(
+                    f"{self._tag} 云端 API Key 无法解密（可能换过 Windows 账户或机器），请重新填写"
+                )
+        elif raw_key:
+            self.cloud_api_key = raw_key
+            encrypted = encrypt_secret(raw_key)
+            if encrypted:
+                cloud_cfg["api_key"] = encrypted
+                try:
+                    self.config.save_config(cfg)
+                    logger.info(f"{self._tag} 云端 API Key 已用 Windows DPAPI 加密保存")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        f"{self._tag} 云端 API Key 加密回写失败：%s", type(exc).__name__
+                    )
+        self.cloud_voice_id = str(cloud_cfg.get("voice_id") or "").strip()
+        self.cloud_voice_name = ""
+        # Breeze Blue 当前固定默认模型、WAV 输出；音量/增强不单独暴露。
+        self.cloud_guidance_scale = 1.0
+        self.cloud_speed = 1.0
+        self.cloud_volume = 1.0
+        self.cloud_timeout = 90
+        self.cloud_max_concurrency = 2
+        local_cfg = cfg.get("local")
+        local_cfg = local_cfg if isinstance(local_cfg, dict) else {}
+
+        def _local(key, default):
+            return local_cfg.get(key, cfg.get(key, default))
+        self.tts_probability = _as_int(cfg.get("tts_probability", 50), 50, 0, 100)
         self.min_length = _as_int(cfg.get("min_length", 5), 5, 1, 1000)
-        # 单条防呆上限：设置里不暴露，固定 600 字
-        self.max_total_chars = 600
+        # 单条防呆上限：与 Breeze Blue 单次输入上限保持一致
+        self.max_total_chars = 1000
         self.blocked_words = [str(w) for w in (cfg.get("blocked_words") or []) if str(w).strip()]
 
         # 服务地址只由「服务端口」决定（127.0.0.1:端口），连接/启动/探测共用
-        self.service_port = _as_int(cfg.get("service_port", 9000), 9000, 1, 65535)
+        self.service_port = _as_int(_local("service_port", 9000), 9000, 1, 65535)
         self.breeze_api = f"http://127.0.0.1:{self.service_port}"
-        self.voice_id = str(cfg.get("voice_id") or "").strip()
-        self.cfg_scale = _as_float(cfg.get("cfg_scale", 2.0), 2.0, 1.0, 4.0)
-        self.seed = _as_int(cfg.get("seed", 42), 42, 0, 2**31 - 1)
-        self.timeout = _as_int(cfg.get("timeout", 30), 30, 5, 300)
+        self.voice_id = str(_local("voice_id", "") or "").strip()
+        self.cfg_scale = _as_float(cfg.get("cfg_scale", 2.0), 2.0, 1.0, 10.0)
+        self.cloud_guidance_scale = self.cfg_scale
+        self.timeout = _as_int(_local("timeout", 90), 90, 5, 300)
+        self.cloud_timeout = _as_int(cloud_cfg.get("timeout", 90), 90, 5, 300)
 
         self.enable_auto_instruction = _as_bool(cfg.get("enable_auto_instruction", True), True)
         self.llm_recognition = str(cfg.get("llm_recognition") or "").strip()
         self.style_preset = str(cfg.get("style_preset") or "normal").strip() or "normal"
         self.custom_instruction = str(cfg.get("custom_instruction") or "").strip()
 
-        self.speed_ratio = _as_int(cfg.get("speed_ratio", 0), 0, -50, 100)
+        self.speed = _as_float(cfg.get("speed", 1.0), 1.0, 0.5, 2.0)
+        if "speed" not in cfg and cfg.get("speed_ratio") is not None:
+            # 兼容旧配置：-50~100 百分比换算成 0.5x~2.0x
+            try:
+                old_ratio = float(cfg.get("speed_ratio") or 0)
+            except (TypeError, ValueError):
+                old_ratio = 0.0
+            self.speed = max(0.5, min(2.0, 1.0 + old_ratio / 100.0))
+        # audio_ops / 云端接口仍使用百分比参数
+        self.speed_ratio = max(-50, min(100, round((self.speed - 1.0) * 100)))
         self.pitch_shift = _as_int(cfg.get("pitch_shift", 0), 0, -12, 12)
+        self.volume = _as_float(cfg.get("volume", 1.0), 1.0, 0.5, 2.0)
+        self.cloud_volume = self.volume
 
-        self.enable_tts_tool_minmax = _as_bool(cfg.get("enable_tts_tool_minmax", True), True)
         self.enable_llm_response = _as_bool(cfg.get("enable_llm_response", False), False)
 
         self.enable_tts_command = _as_bool(cfg.get("enable_tts_command", True), True)
@@ -323,11 +382,11 @@ class BreezeTTSPlugin(Star):
             ]
 
         # ---- 本地服务（模型目录 / 起停控制）----
-        self.model_dir = str(cfg.get("model_dir") or "").strip()
-        self.model_file = str(cfg.get("model_file") or "").strip()
-        self.service_parallel = _as_int(cfg.get("service_parallel", 4), 4, 1, 16)
-        self.service_warmup = _as_bool(cfg.get("service_warmup", False), False)
-        self.idle_stop_minutes = _as_int(cfg.get("idle_stop_minutes", 5), 5, 1, 1440)
+        self.model_dir = str(_local("model_dir", "") or "").strip()
+        self.model_file = str(_local("model_file", "") or "").strip()
+        self.service_parallel = _as_int(_local("service_parallel", 4), 4, 1, 16)
+        self.service_warmup = _as_bool(_local("service_warmup", False), False)
+        self.idle_stop_minutes = _as_int(_local("idle_stop_minutes", 5), 5, 0, 1440)
         # 检查间隔：最小值 30s，最大值动态跟随「空闲停止时间 × 60」
         self.split_enabled = _as_bool(_group_get(cfg, "split_enabled", True), True)
         self.split_min_chars = _as_int(
@@ -338,23 +397,26 @@ class BreezeTTSPlugin(Star):
         )
         self.split_gap_ms = _as_int(_group_get(cfg, "split_gap_ms", 350), 350, 0, 2000)
         self.split_parallel = _as_bool(_group_get(cfg, "split_parallel", True), True)
-        self.auto_start_service = _as_bool(cfg.get("auto_start_service", True), True)
-        self.preload_on_load = _as_bool(cfg.get("preload_on_load", True), True)
+        self.auto_start_service = _as_bool(_local("auto_start_service", True), True)
+        self.preload_on_load = _as_bool(_local("preload_on_load", True), True)
         self._auto_start_task = None
         # 持久化数据按 AstrBot 规范放 data/plugin_data/<插件名>；拿不到就退回插件目录
         try:
             data_dir = str(StarTools.get_data_dir(str(getattr(self, "name", "") or "") or None))
         except Exception:  # noqa: BLE001
             data_dir = ""
-        self.service = ServiceManager(
-            plugin_dir=os.path.dirname(os.path.abspath(__file__)),
-            model_dir=self.model_dir,
-            model_file=self.model_file,
-            port=self.service_port,
-            parallel=self.service_parallel,
-            data_dir=data_dir,
-            warmup=self.service_warmup,
-        )
+        self.data_dir = data_dir
+        self.service = None
+        if self.backend_name == "local":
+            self.service = ServiceManager(
+                plugin_dir=os.path.dirname(os.path.abspath(__file__)),
+                model_dir=self.model_dir,
+                model_file=self.model_file,
+                port=self.service_port,
+                parallel=self.service_parallel,
+                data_dir=data_dir,
+                warmup=self.service_warmup,
+            )
         self._inflight = 0
         self._last_use = 0.0
         self._prewarm_task = None
@@ -365,43 +427,107 @@ class BreezeTTSPlugin(Star):
         # 串行化「启动/停止」与「合成开始」：避免空闲停止在合成刚起步时把服务杀掉
         self._service_gate = asyncio.Lock()
         self._idle_warned = False
+        self._resource_warn_at: dict[str, float] = {}
 
-        self.gpu = GpuProbe()
-        self.client = BreezeTTSClient(
-            api_base=self.breeze_api,
-            voice=self.voice_id,
-            cfg_scale=self.cfg_scale,
-            seed=self.seed,
-            timeout=self.timeout,
-        )
+        self.gpu = GpuProbe() if self.backend_name == "local" else None
+        if self.backend_name == "cloud":
+            self.voice_id = self.cloud_voice_id
+            self.client = BreezeCloudClient(
+                base_url=self.cloud_base_url,
+                api_key=self.cloud_api_key,
+                voice_id=self.cloud_voice_id,
+                guidance_scale=self.cloud_guidance_scale,
+                speed=self.cloud_speed,
+                volume=self.cloud_volume,
+                timeout=self.cloud_timeout,
+            )
+            self.cloud_sem = asyncio.Semaphore(self.cloud_max_concurrency)
+        else:
+            self.client = BreezeTTSClient(
+                api_base=self.breeze_api,
+                voice=self.voice_id,
+                cfg_scale=self.cfg_scale,
+                timeout=self.timeout,
+                volume=self.volume,
+            )
+            self.cloud_sem = None
 
         if not audio_ops._HAS_NUMPY and (self.speed_ratio or self.pitch_shift):
-            logger.warning("[BreezeTTS] 环境缺少 numpy，语速/音调后处理将不生效")
+            logger.warning(f"{self._tag} 环境缺少 numpy，语速/音调后处理将不生效")
 
         # clone_tts 工具随着插件启用，不再单独开关
-        self.context.add_llm_tools(BreezeTTSTool(plugin=self))
+        tool = BreezeTTSTool(plugin=self)
+        tool.description = (
+            "把文本转成语音发出去。当用户想听声音、让你说句话、或要求用语音回答时调用。"
+            f"text 是你要说的内容，长度需在 {self.min_length}~{self.max_total_chars} 字之间；"
+            "context_texts 是你希望的说话风格（可选）。"
+        )
+        self.context.add_llm_tools(tool)
 
         # 「服务控制」页的接口（选目录 / 起停服务）
         try:
             register_web_apis(self)
+        except Exception:  # noqa: BLE001
+            logger.exception(f"{self._tag} 服务控制接口注册失败")
+
+    async def _stop_stale_local_service(self) -> None:
+        """云端模式下清理本插件遗留的本地服务，保证只跑一个后端。"""
+        try:
+            manager = ServiceManager(
+                plugin_dir=os.path.dirname(os.path.abspath(__file__)),
+                model_dir=self.model_dir,
+                model_file=self.model_file,
+                port=self.service_port,
+                parallel=self.service_parallel,
+                data_dir=self.data_dir,
+                warmup=self.service_warmup,
+            )
+            loop = asyncio.get_running_loop()
+            healthy, _ = await loop.run_in_executor(None, manager.health, 1.0)
+            if not healthy:
+                return
+            result = await loop.run_in_executor(None, manager.stop)
+            logger.info(f"{self._tag} 云端模式清理本地遗留服务：{result.get('message')}")
         except Exception as exc:  # noqa: BLE001
-            logger.error(f"[BreezeTTS] 服务控制接口注册失败：{exc}")
+            logger.warning(f"{self._tag} 清理本地遗留服务失败：{exc}")
 
     async def initialize(self):
-        """插件启用时：按配置的端口检查服务，并识别音色"""
+        """插件启用时：本地检查服务；云端只校验配置与 API。"""
         self._last_use = time.time()
+        if self.backend_name == "cloud":
+            if not self.cloud_api_key:
+                logger.warning(f"{self._tag} 云端模式缺少 API Key，语音会跳过")
+                return
+            if not self.cloud_voice_id:
+                logger.warning(f"{self._tag} 云端模式缺少 voice_id，语音会跳过")
+                return
+            await self._stop_stale_local_service()
+            ok = await self.client.health()
+            if ok:
+                self.cloud_voice_name = await self.client.voice_name(self.cloud_voice_id)
+                logger.info(
+                    f"{self._tag} 云端模式已就绪：%s，音色：%s",
+                    self.cloud_base_url,
+                    self.cloud_voice_name or self.cloud_voice_id,
+                )
+            else:
+                logger.warning(
+                    f"{self._tag} 云端模式已启用，但 API 暂不可达：%s（语音会跳过）",
+                    self.cloud_base_url,
+                )
+            return
         self._schedule_idle_stop()
         ok = await self.client.health()
         if not ok:
             if self.auto_start_service and self.preload_on_load:
-                logger.info("[BreezeTTS] 服务离线，正在预加载…")
+                logger.info(f"{self._tag} 服务离线，正在预加载…")
                 # 保留引用，防止任务被垃圾回收（asyncio 只持弱引用）
                 self._auto_start_task = asyncio.create_task(self._auto_start_service())
             elif self.auto_start_service:
-                logger.info("[BreezeTTS] 服务离线（启动时不预加载，首条语音再拉起）")
+                logger.info(f"{self._tag} 服务离线（启动时不预加载，首条语音再拉起）")
             else:
                 logger.warning(
-                    f"[BreezeTTS] 已启用，但连不上服务 {self.breeze_api}"
+                    f"{self._tag} 已启用，但连不上服务 {self.breeze_api}"
                     "（确认服务确实跑在这个端口，可在「服务端口」里改；"
                     "或到「服务控制」页点一下启动）；语音会静默跳过，文本回复不受影响"
                 )
@@ -409,38 +535,51 @@ class BreezeTTSPlugin(Star):
 
         await self._refresh_voice()
 
-        logger.info(f"[BreezeTTS] 已启用，服务在线：{self.breeze_api}，音色：{self.voice_id or '（未识别）'}")
+        logger.info(f"{self._tag} 已启用，服务在线：{self.breeze_api}，音色：{self.voice_id or '（未识别）'}")
 
     async def _refresh_voice(self) -> list[str]:
         """刷新服务端音色列表，顺便补齐没填的 voice_id。"""
-        voices = await self.client.list_voices()
+        raw_voices = await self.client.list_voices()
+        voices = [
+            str(item.get("id") if isinstance(item, dict) else item)
+            for item in raw_voices
+            if str(item.get("id") if isinstance(item, dict) else item).strip()
+        ]
         if not self.voice_id:
             if voices:
                 self.voice_id = voices[0]
                 self.client.voice = voices[0]
+                preview = ", ".join(voices[:5])
+                if len(voices) > 5:
+                    preview += f" 等 {len(voices)} 个"
                 logger.info(
-                    f"[BreezeTTS] 未配置 voice_id，自动使用第一个音色：{voices[0]}"
-                    f"（服务端共 {len(voices)} 个：{', '.join(voices)}）"
+                    f"{self._tag} 未配置 voice_id，自动使用第一个音色：{voices[0]}"
+                    f"（服务端共 {len(voices)} 个：{preview}）"
                 )
             else:
                 logger.warning(
-                    "[BreezeTTS] 服务端还没有任何音色，语音合成会失败；"
+                    f"{self._tag} 服务端还没有任何音色，语音合成会失败；"
                     "请先按 README 的「克隆音色」步骤克隆一个"
                 )
         elif voices and self.voice_id not in voices:
+            preview = ", ".join(voices[:5])
+            if len(voices) > 5:
+                preview += f" 等 {len(voices)} 个"
             logger.warning(
-                f"[BreezeTTS] 音色 '{self.voice_id}' 不在服务端列表中，"
-                f"现有音色：{', '.join(voices)}"
+                f"{self._tag} 音色 '{self.voice_id}' 不在服务端列表中，"
+                f"现有音色：{preview}"
             )
         return voices
 
     async def _auto_start_service(self):
         """按配置自动拉起本地模型服务（异步，不阻塞插件加载）。"""
+        if self.backend_name != "local":
+            return
         if not IS_WINDOWS:
-            logger.info("[BreezeTTS] 非 Windows 环境，跳过自动启动本地服务")
+            logger.info(f"{self._tag} 非 Windows 环境，跳过自动启动本地服务")
             return
         if not self.service.model_dir:
-            logger.info("[BreezeTTS] 配置里没填「本地模型目录」，跳过自动启动")
+            logger.info(f"{self._tag} 配置里没填「本地模型目录」，跳过自动启动")
             return
         try:
             loop = asyncio.get_running_loop()
@@ -450,32 +589,33 @@ class BreezeTTSPlugin(Star):
             free_r = await loop.run_in_executor(None, self.free_ram_mb)
             free_commit = await loop.run_in_executor(None, self.free_commit_mb)
             if free_commit is not None and free_commit < COMMIT_SAFE_MB:
-                logger.warning(
-                    f"[BreezeTTS] 提交内存只剩 {free_commit} MB（低于 {COMMIT_SAFE_MB} MB），"
-                    f"暂不自动启动"
+                self._warn_resource(
+                    "auto-commit",
+                    f"提交内存只剩 {free_commit} MB（低于 {COMMIT_SAFE_MB} MB），暂不自动启动",
                 )
                 return
             if (free_v is not None and free_v < need_v) or (
                 free_r is not None and free_r < need_r
             ):
-                logger.warning(
-                    f"[BreezeTTS] 资源不足（显存 {free_v}/{need_v} MB，内存 {free_r}/{need_r} MB），"
-                    f"暂不自动启动；下次语音请求会再检查"
+                self._warn_resource(
+                    "auto-resource",
+                    f"资源不足（显存 {free_v}/{need_v} MB，内存 {free_r}/{need_r} MB），"
+                    f"暂不自动启动；下次语音请求会再检查",
                 )
                 return
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[BreezeTTS] 启动前检查失败，继续尝试启动：{exc}")
-        logger.info("[BreezeTTS] 探测不到服务，按配置自动启动本地模型（首次加载约 5~10 秒）…")
+            logger.warning(f"{self._tag} 启动前检查失败，继续尝试启动：{exc}")
+        logger.info(f"{self._tag} 探测不到服务，按配置自动启动本地模型（首次加载约 5~10 秒）…")
         try:
             loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(None, self.service.start)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"[BreezeTTS] 自动启动异常：{exc}")
+        except Exception:  # noqa: BLE001
+            logger.exception(f"{self._tag} 自动启动异常")
             return
         if not result.get("ok"):
-            logger.warning(f"[BreezeTTS] 自动启动失败：{result.get('message')}")
+            logger.warning(f"{self._tag} 自动启动失败：{result.get('message')}")
             return
-        logger.info(f"[BreezeTTS] {result.get('message')}")
+        logger.info(f"{self._tag} {result.get('message')}")
         self.breeze_api = f"http://127.0.0.1:{self.service_port}"
         self.client.api_base = self.breeze_api
         await self._refresh_voice()
@@ -494,6 +634,8 @@ class BreezeTTSPlugin(Star):
 
     def _schedule_idle_stop(self) -> None:
         """软截止 = 最后活动 + 空闲分钟；硬上限 = 本轮开始 + 2×空闲分钟。"""
+        if self.backend_name != "local":
+            return
         self._cancel_idle_timers()
         if not self.idle_stop_minutes or not self._last_use:
             return
@@ -512,19 +654,23 @@ class BreezeTTSPlugin(Star):
         if self._inflight:
             return
         logger.info(
-            f"[BreezeTTS] 空闲将满 {self.idle_stop_minutes} 分钟，约 30 秒后停止服务"
+            f"{self._tag} 空闲将满 {self.idle_stop_minutes} 分钟，约 30 秒后停止服务"
         )
 
     async def _idle_stop(self) -> None:
+        if self.backend_name != "local":
+            return
         loop = asyncio.get_running_loop()
         async with self._service_gate:
             if self._inflight:
                 self._stop_pending = True
-                logger.info("[BreezeTTS] 到停止时间但仍在合成，等这次合成结束就停止")
+                logger.info(f"{self._tag} 到停止时间但仍在合成，等这次合成结束就停止")
                 return
             await self._do_stop(loop)
 
     async def _do_stop(self, loop) -> None:
+        if self.backend_name != "local":
+            return
         if not await loop.run_in_executor(None, self.client_health):
             # 服务已经不在（可能被手动停掉）：清空计时状态，避免残留
             self._last_use = 0.0
@@ -532,24 +678,42 @@ class BreezeTTSPlugin(Star):
             self._stop_pending = False
             self._cancel_idle_timers()
             return
-        logger.info(f"[BreezeTTS] 空闲 {self.idle_stop_minutes} 分钟，停止服务释放显存")
+        logger.info(f"{self._tag} 空闲 {self.idle_stop_minutes} 分钟，停止服务释放显存")
         result = await loop.run_in_executor(None, self.service.stop)
-        logger.info(f"[BreezeTTS] {result.get('message')}")
+        logger.info(f"{self._tag} {result.get('message')}")
         self._last_use = 0.0
         self._cycle_start = 0.0
         self._stop_pending = False
         self._cancel_idle_timers()
 
     def client_health(self) -> bool:
+        if self.backend_name != "local" or self.service is None:
+            return False
         return bool(self.service.health(timeout=0.5)[0])
 
     async def terminate(self):
         self._cancel_idle_timers()
         if self._prewarm_task is not None and not self._prewarm_task.done():
             self._prewarm_task.cancel()
+        if self.backend_name == "cloud":
+            logger.info(f"{self._tag} 插件已停用/卸载（云端模式无本地进程）")
+            return
+        try:
+            next_backend = str(self.config.get("backend") or "local").strip().lower()
+        except Exception:  # noqa: BLE001
+            next_backend = "local"
+        if next_backend != "local":
+            # 从本地切到云端：重载时把遗留的本地服务停掉，保证只跑一个后端。
+            try:
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(None, self.service.stop)
+                logger.info(f"{self._tag} 已切换云端，停止遗留本地服务：{result.get('message')}")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"{self._tag} 切换云端时停止本地服务失败：{exc}")
+            return
         # 注意：插件停用/重载时故意不结束本地服务，避免「改个配置服务就断了」。
         # 需要停服务请用「服务控制」页的按钮。
-        logger.info("[BreezeTTS] 插件已停用/卸载（本地服务保持运行，可在服务控制页手动停止）")
+        logger.info(f"{self._tag} 插件已停用/卸载（本地服务保持运行，可在服务控制页手动停止）")
 
     def fail_reply(self, default: str = "") -> str:
         if self.fail_reply_texts:
@@ -596,10 +760,10 @@ class BreezeTTSPlugin(Star):
             raw = raw.replace("\n", " ").strip()
             if len(raw) > 80:
                 raw = raw[:80]
-            logger.debug(f"[BreezeTTS] 自动语气指令：{raw}")
+            logger.debug(f"{self._tag} 自动语气指令：{raw}")
             return raw
         except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[BreezeTTS] 自动语气指令生成失败，回退预设：{exc}")
+            logger.debug(f"{self._tag} 自动语气指令生成失败，回退预设：{exc}")
             return ""
 
     async def resolve_instruction(self, event: AstrMessageEvent, text: str) -> str:
@@ -718,13 +882,21 @@ class BreezeTTSPlugin(Star):
         except (OSError, ValueError, subprocess.SubprocessError):
             return None
 
+    def _warn_resource(self, key: str, message: str) -> None:
+        """资源不足日志限频：同一状态 5 分钟内只 warning 一次。"""
+        now = time.time()
+        if now - self._resource_warn_at.get(key, 0.0) < 300:
+            return
+        self._resource_warn_at[key] = now
+        logger.warning(f"{self._tag} {message}")
+
     async def _wait_resources(self) -> bool:
         """等待显存与内存都够；不足返回 False。"""
         loop = asyncio.get_running_loop()
         need_mb = self.vram_need_mb() + TTS_VRAM_MARGIN_MB
         ram_need = self.ram_need_mb()
         logger.info(
-            f"[BreezeTTS] 预计启动需要 {need_mb} MB 显存、{ram_need} MB 内存"
+            f"{self._tag} 预计启动需要 {need_mb} MB 显存、{ram_need} MB 内存"
             f"（模型：{self.model_file or '自动'}）"
         )
 
@@ -732,9 +904,10 @@ class BreezeTTSPlugin(Star):
         free_ram = await loop.run_in_executor(None, self.free_ram_mb)
         free_commit = await loop.run_in_executor(None, self.free_commit_mb)
         if free_commit is not None and free_commit < COMMIT_SAFE_MB:
-            logger.warning(
-                f"[BreezeTTS] 提交内存只剩 {free_commit} MB（低于 {COMMIT_SAFE_MB} MB），"
-                f"跳过本次语音，避免把系统顶死"
+            self._warn_resource(
+                "commit",
+                f"提交内存只剩 {free_commit} MB（低于 {COMMIT_SAFE_MB} MB），"
+                f"跳过本次语音，避免把系统顶死",
             )
             return False
         waited = 0
@@ -742,8 +915,8 @@ class BreezeTTSPlugin(Star):
             (free_mb is not None and free_mb < need_mb)
             or (free_ram is not None and free_ram < ram_need)
         ) and waited < 5:
-            logger.info(
-                f"[BreezeTTS] 资源不足（显存 {free_mb} MB/{need_mb} MB，"
+            logger.debug(
+                f"{self._tag} 资源不足（显存 {free_mb} MB/{need_mb} MB，"
                 f"内存 {free_ram} MB/{ram_need} MB），等待其他程序释放…"
             )
             await asyncio.sleep(1)
@@ -752,31 +925,34 @@ class BreezeTTSPlugin(Star):
             free_ram = await loop.run_in_executor(None, self.free_ram_mb)
 
         if free_mb is not None and free_mb < need_mb:
-            logger.warning(
-                f"[BreezeTTS] 显存仍不足（可用 {free_mb} MB < {need_mb} MB），跳过本次语音"
+            self._warn_resource(
+                "vram",
+                f"显存仍不足（可用 {free_mb} MB < {need_mb} MB），跳过本次语音",
             )
             return False
         if free_ram is not None and free_ram < ram_need:
-            logger.warning(
-                f"[BreezeTTS] 内存仍不足（可用 {free_ram} MB < {ram_need} MB），"
-                f"跳过本次语音（避免合成超时）"
+            self._warn_resource(
+                "ram",
+                f"内存仍不足（可用 {free_ram} MB < {ram_need} MB），"
+                f"跳过本次语音（避免合成超时）",
             )
             return False
+        self._resource_warn_at.clear()
         return True
 
     async def _start_service(self) -> bool:
         """启动服务，失败重试一次。调用方需持有门锁。"""
         loop = asyncio.get_running_loop()
-        logger.info("[BreezeTTS] 服务离线，按需启动（约 2~3 秒）…")
+        logger.info(f"{self._tag} 服务离线，按需启动（约 2~3 秒）…")
         result = await loop.run_in_executor(None, self.service.start)
         if not result.get("ready"):
             logger.warning(
-                f"[BreezeTTS] 启动失败：{result.get('message')}，1 秒后重试一次"
+                f"{self._tag} 启动失败：{result.get('message')}，1 秒后重试一次"
             )
             await asyncio.sleep(1.0)
             result = await loop.run_in_executor(None, self.service.start)
         if not result.get("ready"):
-            logger.warning(f"[BreezeTTS] 重试仍失败：{result.get('message')}")
+            logger.warning(f"{self._tag} 重试仍失败：{result.get('message')}")
             return False
         self.breeze_api = f"http://127.0.0.1:{self.service_port}"
         self.client.api_base = self.breeze_api
@@ -786,11 +962,17 @@ class BreezeTTSPlugin(Star):
 
     async def begin_synth(self) -> bool:
         """确保服务在线并登记一次合成；失败返回 False。"""
+        if self.backend_name == "cloud":
+            if not self.cloud_api_key or not self.cloud_voice_id:
+                logger.warning(f"{self._tag} 云端配置不完整，跳过语音")
+                return False
+            self._inflight += 1
+            return True
         loop = asyncio.get_running_loop()
         async with self._service_gate:
             if not await loop.run_in_executor(None, self.client_health):
                 if not self.auto_start_service:
-                    logger.warning("[BreezeTTS] 服务离线，且未开启「自动启动」，跳过语音")
+                    logger.warning(f"{self._tag} 服务离线，自动启动未开启，跳过语音")
                     return False
                 if not await self._wait_resources():
                     return False
@@ -803,11 +985,15 @@ class BreezeTTSPlugin(Star):
     def note_activity(self) -> None:
         """手动启动服务后也算一次“使用”，让空闲计时从零开始。"""
         self._last_use = time.time()
+        if self.backend_name != "local":
+            return
         self._arm_cycle()
         self._schedule_idle_stop()
 
     def end_synth(self) -> None:
         self._inflight = max(0, self._inflight - 1)
+        if self.backend_name == "cloud":
+            return
         self._last_use = time.time()
         if self._stop_pending:
             self._stop_pending = False
@@ -820,12 +1006,14 @@ class BreezeTTSPlugin(Star):
         self._schedule_idle_stop()
 
     def _split_concurrency(self) -> int:
-        """分段并发数：开启并发且服务槽位足够（cfg 请求占 2 槽）时用 2，否则 1。"""
+        """分段并发数：local 看服务槽位；cloud 看云端并发上限。"""
         if not self.split_parallel:
             return 1
+        if self.backend_name == "cloud":
+            return max(1, self.cloud_max_concurrency)
         if self.service_parallel < 4:
-            logger.info(
-                f"[BreezeTTS] 服务并行槽只有 {self.service_parallel}，"
+            logger.debug(
+                f"{self._tag} 服务并行槽只有 {self.service_parallel}，"
                 f"分段改用串行，避免 409"
             )
             return 1
@@ -840,6 +1028,15 @@ class BreezeTTSPlugin(Star):
             else [text]
         )
         if len(segments) <= 1:
+            if self.backend_name == "cloud":
+                async with self.cloud_sem:
+                    return await self.client.synth(
+                        text=text,
+                        instructions=instruction or None,
+                        speed_ratio=self.speed_ratio,
+                        pitch_shift=self.pitch_shift,
+                        cfg_scale=cfg,
+                    )
             return await self.client.synth(
                 text=text,
                 instructions=instruction or None,
@@ -849,8 +1046,8 @@ class BreezeTTSPlugin(Star):
             )
 
         concurrency = self._split_concurrency()
-        logger.info(
-            f"[BreezeTTS] 分段合成：{len(segments)} 段，"
+        logger.debug(
+            f"{self._tag} 分段合成：{len(segments)} 段，"
             f"段间 {self.split_gap_ms} ms，并发 {concurrency} → "
             f"{[len(s) for s in segments]}"
         )
@@ -858,6 +1055,17 @@ class BreezeTTSPlugin(Star):
 
         async def _one(seg: str):
             async with sem:
+                if self.backend_name == "cloud":
+                    async with self.cloud_sem:
+                        return await self.client.synth(
+                            text=seg,
+                            instructions=instruction or None,
+                            speed_ratio=self.speed_ratio,
+                            pitch_shift=self.pitch_shift,
+                            cfg_scale=cfg,
+                            pad_ms=0,
+                            lead_ms=0,
+                        )
                 return await self.client.synth(
                     text=seg,
                     instructions=instruction or None,
@@ -893,7 +1101,7 @@ class BreezeTTSPlugin(Star):
                 detected = await self.client.detect_voice()
                 if detected:
                     self.voice_id = detected
-                    logger.info(f"[BreezeTTS] 自动识别到音色：{detected}")
+                    logger.info(f"{self._tag} 自动识别到音色：{detected}")
             except Exception:  # noqa: BLE001
                 pass
 
@@ -901,8 +1109,8 @@ class BreezeTTSPlugin(Star):
         instruction = (
             override if override else await self.resolve_instruction(event, text)
         )
-        logger.info(
-            f"[BreezeTTS] 语气指令：{instruction or '（无）'} | 文本：{text[:30]}"
+        logger.debug(
+            f"{self._tag} 语气指令：{instruction or '（无）'} | 文本：{text[:30]}"
         )
         try:
             wav = await self.synth_wav(text, instruction, self.cfg_for(instruction))
@@ -913,8 +1121,10 @@ class BreezeTTSPlugin(Star):
         return self.client.to_base64(wav)
 
     @filter.on_llm_request()
-    async def cold_start_prewarm_hook(self, event, req):
+    async def cold_start_prewarm_hook(self, event, _req):
         """服务离线时，在 LLM 思考期间后台拉起服务。"""
+        if self.backend_name != "local":
+            return
         if not self.enable_tts or not self.auto_start_service:
             return
         loop = asyncio.get_running_loop()
@@ -926,6 +1136,8 @@ class BreezeTTSPlugin(Star):
 
     async def _prewarm(self) -> None:
         """LLM 思考期间提前启动服务，省掉正式合成前的等待。"""
+        if self.backend_name != "local":
+            return
         loop = asyncio.get_running_loop()
         try:
             async with self._service_gate:
@@ -933,12 +1145,12 @@ class BreezeTTSPlugin(Star):
                     return
                 if not await self._wait_resources():
                     return
-                logger.info("[BreezeTTS] 检测到冷启动，提前拉起服务…")
+                logger.info(f"{self._tag} 检测到冷启动，提前拉起服务…")
                 if await self._start_service():
                     self.note_activity()
-                    logger.info("[BreezeTTS] 预热完成，服务已就绪")
+                    logger.info(f"{self._tag} 预热完成，服务已就绪")
         except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[BreezeTTS] 预热失败：{exc}")
+            logger.debug(f"{self._tag} 预热失败：{exc}")
 
     @filter.on_decorating_result()
     async def on_decorating_result(self, event: AstrMessageEvent):
@@ -948,7 +1160,7 @@ class BreezeTTSPlugin(Star):
 
             result = event.get_result()
             if result is None or not result.chain:
-                logger.debug("[BreezeTTS] 无结果，跳过")
+                logger.debug(f"{self._tag} LLM 响应为空，跳过语音")
                 return
 
             # 本轮走过 clone_tts（保留文字开启时）：按工具文本统一出「文字 + 语音」，内容一致
@@ -958,8 +1170,8 @@ class BreezeTTSPlugin(Star):
                 if task is not None:
                     try:
                         wav = await task  # 工具里已经开跑，通常此时刚好拿结果
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(f"[BreezeTTS] 工具后台合成失败：{exc}")
+                    except Exception:  # noqa: BLE001
+                        logger.exception(f"{self._tag} 工具后台合成失败")
                         wav = None
                 else:
                     instruction = str(
@@ -977,9 +1189,9 @@ class BreezeTTSPlugin(Star):
                         Comp.Plain(tool_text),
                         Comp.Record.fromBase64(self.client.to_base64(wav)),
                     ]
-                    logger.info("[BreezeTTS] 已按工具文本统一发送「文字 + 语音」")
+                    logger.debug(f"{self._tag} 已按工具文本统一发送「文字 + 语音」")
                 else:
-                    logger.warning("[BreezeTTS] 工具文本配音失败，只发文字")
+                    logger.warning(f"{self._tag} 工具文本配音失败，只发文字")
                 return
 
             # 只处理 LLM 产出（跳过指令返回等）
@@ -993,43 +1205,43 @@ class BreezeTTSPlugin(Star):
                 return
             # 「保留文字」关闭时会用零宽字符抹掉文字，这里别再给空内容配音
             if not text.replace(ZERO_WIDTH, "").strip():
-                logger.debug("[BreezeTTS] 文字已被抹掉（只发语音模式），跳过装饰")
+                logger.debug(f"{self._tag} 文字已被抹掉（只发语音模式），跳过装饰")
                 return
 
             # 只保留一个防呆上限，正常长度交给分段合成
             if len(text) > self.max_total_chars:
                 logger.debug(
-                    f"[BreezeTTS] 文本 {len(text)} 字超过防呆上限 {self.max_total_chars}，跳过"
+                    f"{self._tag} 文本 {len(text)} 字超过防呆上限 {self.max_total_chars}，跳过"
                 )
                 return
             if len(text) < self.min_length:
                 logger.debug(
-                    f"[BreezeTTS] 文本 {len(text)} 字低于下限 {self.min_length}，跳过"
+                    f"{self._tag} 文本 {len(text)} 字低于下限 {self.min_length}，跳过"
                 )
                 return
             if self.hit_blocked(text):
-                logger.debug("[BreezeTTS] 命中屏蔽词，跳过语音")
+                logger.debug(f"{self._tag} 命中屏蔽词，跳过语音")
                 return
             lucky = event.get_extra("breeze_tts_lucky")
             if lucky is None:
                 lucky = self.probability(self.tts_probability)
                 event.set_extra("breeze_tts_lucky", lucky)
             if not lucky:
-                logger.debug("[BreezeTTS] 未命中概率，跳过语音")
+                logger.debug(f"{self._tag} 未命中概率，跳过语音")
                 return
 
-            logger.info(f"[BreezeTTS] 开始合成：{text[:30]}")
+            logger.debug(f"{self._tag} 开始合成：{text[:30]}")
             audio_b64 = await self.synthesize(event, text)
             if not audio_b64:
                 # 合成失败：文字照发，并按配置补一句提示（比如"嗓子哑了"）
-                logger.warning("[BreezeTTS] 语音合成失败，本次只发文字")
+                logger.warning(f"{self._tag} 语音合成失败，本次只发文字")
                 if self.fail_reply_texts:
                     try:
                         res = event.get_result()
                         if res is not None and res.chain:
                             res.chain.append(Comp.Plain(f"\n{self.fail_reply()}"))
                     except Exception as exc:  # noqa: BLE001
-                        logger.debug(f"[BreezeTTS] 追加失败提示出错：{exc}")
+                        logger.debug(f"{self._tag} 追加失败提示出错：{exc}")
                 return
 
             record = Comp.Record.fromBase64(audio_b64)
@@ -1038,8 +1250,8 @@ class BreezeTTSPlugin(Star):
             else:
                 result.chain = [record]
 
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"[BreezeTTS] on_decorating_result 异常：{exc}")
+        except Exception:  # noqa: BLE001
+            logger.exception(f"{self._tag} on_decorating_result 异常")
 
     @filter.command("tts")
     async def cmd_tts(self, event: AstrMessageEvent, text: GreedyStr):
@@ -1069,13 +1281,13 @@ class BreezeTTSPlugin(Star):
             )
             return
 
-        logger.info(
-            f"[BreezeTTS] /tts 手工合成：{content[:30]}"
+        logger.debug(
+            f"{self._tag} /tts 手工合成：{content[:30]}"
             f" | 手写语气：{style or '（走自动分析）'}"
         )
         audio_b64 = await self.synthesize(event, content, instruction_override=style)
         if not audio_b64:
-            logger.warning("[BreezeTTS] /tts 合成失败")
+            logger.warning(f"{self._tag} /tts 合成失败")
             yield event.plain_result(self.fail_reply("（刚刚嗓子有点干,没说出话…稍后再试）"))
             return
 
@@ -1090,7 +1302,7 @@ class BreezeTTSPlugin(Star):
             resp.completion_text = ZERO_WIDTH
             event.stop_event()
         except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[BreezeTTS] 文字抑制失败：{exc}")
+            logger.debug(f"{self._tag} 文字抑制失败：{exc}")
 
 
 @dataclass
@@ -1137,8 +1349,9 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
     ) -> ToolExecResult:
         try:
             return await self._call(context, **kwargs)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[BreezeTTS] 工具执行异常：{exc}")
+        except Exception:  # noqa: BLE001
+            tag = getattr(self.plugin, "_tag", "[BreezeTTS]")
+            logger.exception(f"{tag} 工具执行异常")
             return "语音合成失败"
 
     async def _call(
@@ -1150,12 +1363,11 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
         if not text:
             return "文本不能为空"
 
-        if self.plugin.enable_tts_tool_minmax:
-            limit = getattr(self.plugin, "max_total_chars", 600)
-            if len(text) > limit:
-                return f"文本长度超过上限 {limit}，跳过语音合成"
-            if len(text) < self.plugin.min_length:
-                return f"文本长度低于下限 {self.plugin.min_length}，跳过语音合成"
+        limit = getattr(self.plugin, "max_total_chars", 1000)
+        if len(text) > limit:
+            return f"文本长度超过上限 {limit}，跳过语音合成"
+        if len(text) < self.plugin.min_length:
+            return f"文本长度低于下限 {self.plugin.min_length}，跳过语音合成"
 
         instruction = str(kwargs.get("context_texts") or "").strip()
         if not instruction:
@@ -1188,3 +1400,6 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
         await ev.send(ev.chain_result([Comp.Record.fromBase64(self.plugin.client.to_base64(wav))]))
         ev.set_extra("breeze_voice_silence_mode", True)
         return "SUCCESS"
+
+
+

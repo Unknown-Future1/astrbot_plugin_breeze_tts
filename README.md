@@ -1,22 +1,25 @@
 # 🐋 Breeze TTS 克隆语音 — AstrBot 插件
 
 <p align="center">
-  使用<strong>本地模型克隆的自定义音色</strong>，让你的<strong>大肥鱼</strong>进行语音回复。<br/>
-  支持克隆音色、语速与音调调节，<strong>无需任何 API Key、不按字计费、不依赖外网</strong>。
+  默认使用<strong>本地模型克隆的自定义音色</strong>，让你的<strong>大肥鱼</strong>进行语音回复。<br/>
+  本地模式无需 API Key；也可切换到 <strong>Breeze Blue 官方云端 API</strong>。
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.3.9-blue" alt="version" />
+  <img src="https://img.shields.io/badge/version-1.4.0-blue" alt="version" />
   <img src="https://img.shields.io/badge/AstrBot-%E2%89%A5%204.29.3-orange" alt="astrbot" />
-  <img src="https://img.shields.io/badge/backend-Breeze%20TTS%202-4f9cf9" alt="backend" />
+  <img src="https://img.shields.io/badge/backend-Breeze%20TTS%202%20%2F%20Breeze%20Blue-4f9cf9" alt="backend" />
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license" />
 </p>
 
 
 ---
 
-## 本插件不依赖 AstrBot 的 TTS 功能
+插件现在支持两种后端：
 
-不需要在 AstrBot 里配置任何 TTS 服务提供商。只要装好插件、部署 Breeze 模型、把本地 Breeze 服务跑起来、克隆完音色，填上音色 ID 就能用。
+| 后端            | 说明                                           |
+| --------------- | ---------------------------------------------- |
+| `local`（默认） | 本地 Breeze-TTS-2.cpp                          |
+| `cloud`         | Breeze Blue 官方 API，不启动本地进程，不占资源 |
 
 ---
 
@@ -43,7 +46,7 @@
 | ⚡ **精确语速** | 内置 WSOLA 时间伸缩，音调不变，实测误差 0%（不是靠提示词"约一下"） |
 | 🎚️ **音调调节** | ±12 半音，**变调不改时长**；FFT 实测频率误差 < 0.6% |
 | 🎲 概率触发 | 0~100% 可调，控制语音出现频率 |
-| 📏 长度门限 | 防止过短语怪；长文本交给分段合成（单条防呆 600 字） |
+| 📏 长度门限 | 防止过短语怪；长文本交给分段合成（单条防呆 1000 字） |
 | 🚫 屏蔽词 | 不适合朗读的内容自动跳过 |
 | 🛠️ LLM 工具 | `clone_tts` 让模型主动说话（随插件启用，无单独开关） |
 | 🖥️ **服务控制页** | 面板里选模型目录，一键启动/停止本地服务，看实时状态和日志 |
@@ -72,36 +75,25 @@
 
 ---
 
-## 🚀 初步设置（装完插件 4 步）
+## 🚀 本地初步设置（装完插件 4 步）
 
 1. **装插件**：AstrBot 面板 → 插件市场 → 搜索「Breeze TTS 克隆语音」（或 `astrbot_plugin_breeze_tts`），点安装、等它装完
 
-   ![插件市场里搜索并安装](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@4061292250eec9661a6e0fe0b9489f003339f837/docs/market-install.png)
-
-2. **填模型目录**：插件设置里「本地模型目录」填放刚刚下载完模型的那个文件夹，例如 `D:\Breeze-TTS-2.cpp`
-
+2. **填模型目录**：插件设置 → 基础设置 → 选「」插件设置中点击基础设置选择本地基础设置，「本地模型目录」填放刚刚下载完模型的那个文件夹，例如 `D:\Breeze-TTS-2.cpp`
    - 只填文件夹即可
    - 目录里有多个量化版本时，在「模型文件」里选一个；留空则自动取第一个
-
+   
    > 还没填模型目录也不会报错：插件只发文字、语音静默跳过，日志里会提示去补配置。
-
+   
 3. **确认端口**：默认 `9000`，可以自己改，但不要填被其他服务占用的端口。
-
-   ![① 保存后探测端口](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@33ceb9dfb76e9e916b6cb19a85915bb66210c17d/docs/start-1-detect.png)
-
    填好上面的内容后点**保存**，然后**移步到「服务控制」页启动服务**：
 
    - 刚保存完时，插件会先花几秒探测你设置的端口，所以期间服务页的状态还没出来，属正常
-
-     ![② 自动拉起模型、等待就绪](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@33ceb9dfb76e9e916b6cb19a85915bb66210c17d/docs/start-2-loading.png)
-
-     ![③ 服务已在线](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@33ceb9dfb76e9e916b6cb19a85915bb66210c17d/docs/start-3-online.png)
-
    - 启动服务
 
    - 就绪后状态变成**在线**，这一步才算完成
 
-4. **设置音色**：默认自动使用服务端**第一个音色**，不设置也能出声，所以这一步可以先不管。
+4. **设置音色**：默认自动使用服务端**第一个音色**
    想换音色、或者服务端还一个音色都没有时，看下面「如何设置音色」。
 
 #### 🎙️ 如何设置音色
@@ -113,56 +105,71 @@
 1. 先把服务启动起来（页面右上角显示**在线**）
 2. 在「克隆新音色」里选一段 **3~20 秒的 WAV**，填上它说的**每一个字**和名字
 3. 点「克隆并保存」，新音色立刻出现在音色库和上面的「音色」下拉里
-
-![克隆新音色](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@770f603195c43d0d31cc439861784fd69dba7da7/docs/service-studio.png)
-
 ---
 
-## 🖥 服务页面（服务控制）
+## ☁️ 云端分支初步设置
 
-AstrBot 面板 → 插件 → **Breeze TTS 克隆语音** → 页面「服务控制」。
+云端分支不启动本地 Breeze 服务，TTS 合成交给 Breeze Blue 官方 API，不占本地显卡和本地模型内存。
 
-![音色库与克隆](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@770f603195c43d0d31cc439861784fd69dba7da7/docs/service-studio.png)
+适合：
 
-![试听](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@770f603195c43d0d31cc439861784fd69dba7da7/docs/service-preview.png)
+- 不想下载几 GB 的本地模型
+- 显存/提交内存紧张，希望 TTS 不占本地显卡
+- 只想偶尔发语音，能接受按量计费
+- 想直接用 Breeze Blue 官方音色库或官方克隆音色
 
-### 服务状态
+不适合：
 
-页面每 3 秒自动刷新一次，状态和进程信息不用手动点。
+- 完全离线使用
+- 大量、长期、零成本合成
+- 对官方排序、额度或网络稳定性有强依赖
 
-| 区域 | 内容 |
-| --- | --- |
-| 顶部 | 在线 / 离线、当前服务地址 |
-| 状态卡片 | 端口、进程（PID）、当前模型 |
-| 启动参数 | 目录里有多个 `.gguf` 时，选本次加载哪个 |
-| 音色 | 服务端已加载的音色（含「自动」）；选中**立即生效**，不用重启服务 |
-| 按钮 | 启动 / 关闭 / 重启；关闭会立刻释放显存 |
+### 云端配置步骤
 
-### 🎨 音色工作台（服务在线时才显示）
+1. **切换到云端后端**：插件设置 → 基础设置 → 选「云端 API」。基础设置选择本地基础设置
 
-| 区块 | 怎么用 |
-| --- | --- |
-| 音色库 | 列出全部音色并标注 `使用中` / `已保存` / `仅内存`，每行可试听、改描述、删除 |
-| 克隆新音色 | 选 **WAV** + 逐字转录 + 名字 → 保存；「听一下原音频」可以先确认素材没错 |
-| 试听 | 文本 + 风格预设 / 自定义语气指令 + 语速 / 音调，选好音色点「合成试听」直接播放 |
+2. **填写 API 地址和 API Key**：
+   - API 地址保持默认：
 
-> ⚠️ 克隆**只接受 WAV**：Breeze 的解码器只认 WAV，mp3 / m4a / flac 会被拒绝（先转成 24kHz 单声道 WAV 再传）。
+     ```text
+     https://api.breeze.blue/v1
+     ```
 
-> 💡 试听不会改插件设置；合成出来的音频可以用播放器右侧「⋮」下载。
+   - API Key 在 Breeze Blue 的开发者控制台创建：[获取 API Key](https://breezeblue.ai/zh/app/developer/api-keys)：https://breezeblue.ai/zh/app/developer/api-keys
+     API Key 保存后会进行 Windows DPAPI 加密。
+   - 保存后插件会自动重载，不需要重启 AstrBot。
 
-> 💡 删除音色会同时移除内存与 `.breeze` 文件；文件被服务占用时会提示重启服务后再删。
+3. **确认云端可用**：
 
-> 🖥 需要模型可视化或原始克隆面板时，点页面底部「在浏览器中打开模型界面」，会用系统默认浏览器打开 Breeze 自带的 WebUI。
+   - 服务页显示「云端在线」。
+   - 点「测试连接」应提示云端 API 正常。
+4. **选择音色**：
 
-> [!TIP]
->
-> - 服务是**后台进程**：关掉网页、重启 AstrBot 都不影响它继续跑
-> - **模型目录、模型文件、服务端口、自动拉起**都在「插件设置」里，页面上不重复放输入框
-> - 关掉「启用插件时自动拉起服务」后，重启 AstrBot 不会再拉起模型（把显存留给别的事）
-> - 音色保存在「模型目录」下的音色文件夹里（`voices`，或已有的 `voice`），重启服务后自动加载
-> - 服务的运行状态与日志保存在 `data/plugin_data/astrbot_plugin_breeze_tts/runtime/`（重装插件不会丢）
-> - 想用脚本手动起停（不经过面板）：见 [`scripts/README.md`](scripts/README.md)
+   - 打开「服务控制」页，云端模式默认显示「我的克隆音色」。
+   - 想用官方音色，切到「官方音色库」。
 
+   > 云端音色 ID 和本地音色 ID 不通用，不能把 `本地克隆好的音色` 直接填到云端。实在想用的话，先用本地服务在试听工作台先合成一段语音，然后下载，丢给官方进行克隆
+
+   
+
+### 🎙️ 如何设置音色
+1. 点服务页的「去克隆音色」，会打开 Breeze Blue 官方克隆页。
+2. 初次使用需注册登录，然后上传一个的参考音频，填写逐字文本并确认授权。
+3. 保存克隆后回到插件服务页。切到「我的克隆音色」
+4. 列表最多 3 秒自动刷新；也可以点「刷新音色」。
+5. 找到新音色，点「使用」。
+
+说明：
+
+- 「官方音色库」显示官方/公开音色。
+- 「我的克隆音色」只显示当前账号保存的克隆音色，默认打开这个标签。
+- 插件不代理云端克隆和删除，官方控制台才是音色管理入口。
+- 新克隆音色不保证在列表第一条，用搜索或刷新即可。
+
+
+
+
+## 🖥 服务页面总览
 ---
 
 ## 📖 使用方式
@@ -197,9 +204,9 @@ AstrBot 面板 → 插件 → **Breeze TTS 克隆语音** → 页面「服务控
 
 ![QQ 里 /tts 的实际效果](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@4061292250eec9661a6e0fe0b9489f003339f837/docs/tts-effect.png)
 
-![方括号写法的 /tts](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@b8d9517/docs/tts-style-bracket.png)
+![方括号写法的 /tts](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@b8d9517412ca2acc67006951f2015008785a8233/docs/tts-style-bracket.png)
 
-![竖线写法的 /tts](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@b8d9517/docs/tts-style-pipe.png)
+![竖线写法的 /tts](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@b8d9517412ca2acc67006951f2015008785a8233/docs/tts-style-pipe.png)
 
 ---
 
@@ -230,7 +237,7 @@ AstrBot 面板 → 插件 → **Breeze TTS 克隆语音** → 页面「服务控
 | --- | --- |
 | ≤30 字 | 整段合成，不受影响 |
 | 30~60 字 | 切成 2 段并发，约快 30% |
-| 超过 600 字 | 直接跳过语音（防呆） |
+| 超过 1000 字 | 直接跳过语音（防呆） |
 | 关闭分段 | 恢复整段合成；长文本可能超时，建议同时调小上限 |
 
 > 分段切在标点上，普通陈述接缝较自然；带强烈情绪时句间音高可能跳 5~6 半音，属正常现象。
@@ -247,7 +254,7 @@ AstrBot 面板 → 插件 → **Breeze TTS 克隆语音** → 页面「服务控
 按顺序检查：
 
 1. 触发概率没中（`tts_probability`）
-2. 文本太短（`min_length`）或太长（超 600 字防呆）
+2. 文本太短（`min_length`）或太长（超 1000 字防呆）
 3. 命中屏蔽词
 4. **显存/内存不足**：日志会写「资源不足…跳过本次语音」
 5. 服务启动失败：日志会写「启动失败」
@@ -258,7 +265,7 @@ AstrBot 面板 → 插件 → **Breeze TTS 克隆语音** → 页面「服务控
    没跑就去「**服务控制**」页点「启动服务」
 2. 确认日志里有 `[BreezeTTS] 已启用，服务在线`；若显示"连不上服务"，先启动服务或者重启服务，如果不行，关闭插件再开就行
 3. 检查 `voice_id` 是否存在于 `GET /v1/voices` 列表里（拼错会 404）
-4. 检查 `tts_probability` 是否过低、文本是否短于 `min_length` 或超过 600 字防呆上限
+4. 检查 `tts_probability` 是否过低、文本是否短于 `min_length` 或超过 1000 字防呆上限
 
 ### 日志报 409
 
@@ -302,25 +309,27 @@ AstrBot 默认自带 numpy，正常情况不会出现；若真出现，重装 As
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `enable_tts` | `bool` | `true` | 总开关，关闭后插件完全不介入 |
-| `tts_probability` | `int` | `80` | 触发概率 0~100，`0`=永不触发，`100`=必定触发 |
+| `tts_probability` | `int` | `50` | 触发概率 0~100，`0`=永不触发，`100`=必定触发 |
 | `min_length` | `int` | `5` | 最短合成字数，短于它不合成 |
 | `blocked_words` | `list` | `[]` | 命中任一屏蔽词则跳过语音，文字照发 |
 | `voice_id` | `string` | `""` | 音色名。**留空自动用服务端第一个音色**；有多个时建议明确填写 |
 | `style_preset` | `string` | `normal` | `normal` / `gentle` / `whisper` 三档静态预设 |
-| `speed_ratio` | `int` | `0` | **正数=更快，负数=更慢**，范围 -50~100（±50 即 0.5/1.5 倍） |
+| `speed` | `float` | `1.0` | **0.5x ~ 2.0x**，1.0 原速；本地走 WSOLA，云端走原生 speed |
 | `pitch_shift` | `int` | `0` | **音调（半音）**，-12 ~ +12；正数升高、负数降低，**时长不变** |
+| `volume` | `float` | `1.0` | **0.5 ~ 2.0**；本地线性增益，云端 `voice_settings.volume` |
 
 ### 进阶参数（一般不用改）
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `cfg_scale` | `float` | `2.0` | 引导强度 1.0~4.0，**只在有语气指令时生效** |
-| `seed` | `int` | `42` | 随机种子，固定则同文本生成同音频 |
-| `timeout` | `int` | `30` | 单次请求超时（秒） |
+| `cfg_scale` | `float` | `2.0` | 引导强度 1.0~10.0，常用 2.0~4.0，**只在有语气指令时生效** |
+| `local.timeout` | `int` | `90` | 本地单次合成最长等待（秒） |
+| `cloud.timeout` | `int` | `90` | 云端单次合成最长等待（秒） |
+| `local.idle_stop_minutes` | `int` | `5` | 本地自动休眠分钟数；**0 = 永不休眠/常驻** |
 | `enable_auto_instruction` | `bool` | `true` | 每次合成前多调一次 LLM 分析情绪生成配音指令 |
 | `llm_recognition` | `string` | `""` | 生成指令所用模型，留空=当前会话模型 |
 | `custom_instruction` | `text` | `""` | 手写指令，**优先级最高**，填了就用它 |
-| `enable_tts_tool_minmax` | `bool` | `true` | 工具调用是否也受长度限制 |
+| 工具调用长度 | 固定校验 | 与普通回复共用 `min_length` 和 1000 字防呆上限 |
 | `enable_llm_response` | `bool` | `false` | `false`=群里只看到语音；`true`=文字+语音都发 |
 | `fail_reply_texts` | `list` | 4 条默认文案 | 合成失败时**随机**补发一句；留空则不提示 |
 
@@ -334,7 +343,7 @@ AstrBot 默认自带 numpy，正常情况不会出现；若真出现，重装 As
 | `split_min_chars` | `int` | `30` | 超过这个字数才分段 |
 | `split_max_chars` | `int` | `30` | 每段最大字数（句号优先，单句过长退到逗号） |
 | `split_gap_ms` | `int` | `350` | 段间停顿（毫秒） |
-| `split_parallel` | `bool` | `true` | 启用并发优化（内部固定 2 段，服务槽不足时自动串行） |
+| `split_parallel` | `bool` | `true` | 启用分段并发（内部固定 2 段；本地服务槽不足时自动串行；云端全局并发也固定 2） |
 
 ### 本地服务（模型目录 / 一键起停）
 
@@ -361,6 +370,12 @@ AstrBot 默认自带 numpy，正常情况不会出现；若真出现，重装 As
 
 ---
 
+## 🧪 测试记录
+
+1.4.0 回归结果：`58 pass / 0 fail`，覆盖双后端、配置迁移、DPAPI、工具长度、本地/云端 mock 合成和云端请求格式。
+
+完整记录见 [TEST-RECORD.md](TEST-RECORD.md)。
+
 ## 🔗 相关链接
 
 - 📘 [AstrBot 插件开发文档](https://docs.astrbot.app/dev/star/plugin-new.html)
@@ -376,3 +391,6 @@ AstrBot 默认自带 numpy，正常情况不会出现；若真出现，重装 As
 
 > **注意**：MIT 只覆盖本插件的代码。
 > Breeze TTS 2 的**模型权重**使用 BreezeBlue Research 非商用许可，与本项目许可证无关。
+
+
+

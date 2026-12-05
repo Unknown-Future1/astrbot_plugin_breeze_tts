@@ -5,59 +5,150 @@
     "default": true,
     "hint": "总开关。关闭后插件完全不介入，只发文字。"
   },
-  "model_dir": {
-    "description": "本地模型目录",
+  "backend": {
+    "description": "语音后端选择",
     "type": "string",
-    "default": "",
-    "hint": "你下载的语音模型所在的文件夹路径（里面有 .gguf 模型）"
+    "options": [
+      "local",
+      "cloud"
+    ],
+    "default": "local",
+    "hint": "使用本地 Breeze-TTS-2.cpp服务 或者 使用云端 Breeze Blue 官方API服务",
+    "labels": [
+      "本地模型服务",
+      "云端API服务"
+    ],
+    "subtitles": [
+      "本地 Breeze-TTS-2.cpp服务，完全免费，想发语音多少都行",
+      "云端 Breeze 官方API，有每日免费额度，用多了会超额花钱"
+    ],
+    "obvious_hint": true
   },
-  "model_file": {
-    "description": "模型文件（可选）",
+  "show_section": {
+    "description": "基础设置",
     "type": "string",
-    "default": "",
-    "hint": "留空 = 自动用目录里唯一的模型文件；如果文件夹中放了不同的模型版本时，填文件名指定，例如 breeze-tts-2-q8_0.gguf。"
+    "default": "none",
+    "options": [
+      "none",
+      "local",
+      "cloud"
+    ],
+    "labels": [
+      "收起内容",
+      "本地基础设置",
+      "云端基础设置"
+    ],
+    "hint": "默认收起，选哪块就显示哪部分设置，已保存的值仍然生效。"
   },
-  "service_port": {
-    "description": "服务端口",
-    "type": "int",
-    "default": 9000,
-    "hint": "本地 Breeze 服务的端口：连接、一键启动、探测都用它，默认 9000，也可以换成别的空闲端口。"
+  "cloud": {
+    "description": "Breeze Blue 云端设置",
+    "type": "object",
+    "hint": "云端 Breeze Blue 基础设置。",
+    "items": {
+      "base_url": {
+        "description": "API 地址",
+        "type": "string",
+        "default": "https://api.breeze.blue/v1",
+        "hint": "默认官方地址请求地址。"
+      },
+      "api_key": {
+        "description": "API Key",
+        "type": "string",
+        "default": "",
+        "secret": true,
+        "hint": "Breeze Blue Developer Console 创建的 brz_... Key。保存后自动用 Windows DPAPI 加密；换 Windows 账户或换机器需要重新填写。"
+      },
+      "voice_id": {
+        "description": "云端音色 ID",
+        "type": "string",
+        "default": "",
+        "hint": "形如 voc_xxx；和本地音色 ID 不通用。"
+      },
+      "timeout": {
+        "description": "云端最长等待（秒）",
+        "type": "int",
+        "default": 90,
+        "min": 5,
+        "max": 300,
+        "hint": "单次云端合成的最长等待。如果单次合成超长文本，需要时间会很长，可能超出等待时间。合成会被截停，转为发送文字。默认90s预估可以合成约150字的语音"
+      }
+    },
+    "condition": {
+      "show_section": "cloud"
+    }
   },
-  "service_warmup": {
-    "type": "bool",
-    "description": "启动时运行官方预热（不推荐）",
-    "hint": "预热会让启动多花约 10 多秒，但开启实测，语音质量也几乎无差别。默认关闭。",
-    "default": false
-  },
-  "auto_start_service": {
-    "description": "启用插件时自动拉起服务",
-    "type": "bool",
-    "default": true,
-    "hint": "默认开启,且自动休眠服务依赖于此选项开启"
-  },
-  "preload_on_load": {
-    "type": "bool",
-    "description": "启动 AstrBot 时预加载服务（推荐开启）",
-    "hint": "开启后首条语音更快；单实例锁保证只会拉起一个服务。关闭则启动不占内存，首条语音多等约 3 秒。",
-    "default": true
-  },
-  "idle_stop_minutes": {
-    "type": "int",
-    "description": "自动休眠服务（分钟）",
-    "hint": "最低 1 分钟。在语音合成结束后，等待时间内没有新的语音合成，就会自动休眠本地服务释放显存。如果准备休眠时有新合成，会顺延，但最多只再顺延一个等待时间：例如设 5 分钟，最长 10 分钟就一定休眠一次，防止一直顺延导致服务一直开启。如果顺延时间到点还在合成，会等这次合成结束立刻休眠。休眠后新的语音请求会自动启动（约 2~3 秒）；若显存不足会先等 5 秒再决定是否放弃。",
-    "default": 5
+  "local": {
+    "description": "本地基础设置",
+    "type": "object",
+    "hint": "本地 Breeze-TTS-2.cpp 的模型相关基础设置。",
+    "condition": {
+      "show_section": "local"
+    },
+    "items": {
+      "model_dir": {
+        "description": "本地模型目录",
+        "type": "string",
+        "default": "",
+        "hint": "你下载的语音模型所在的文件夹路径（里面有 .gguf 模型）"
+      },
+      "model_file": {
+        "description": "模型文件（可选）",
+        "type": "string",
+        "default": "",
+        "hint": "留空 = 自动用目录里唯一的模型文件；如果文件夹中放了不同的模型版本时，填文件名指定，例如 breeze-tts-2-q8_0.gguf。"
+      },
+      "service_port": {
+        "description": "服务端口",
+        "type": "int",
+        "default": 9000,
+        "hint": "本地 Breeze 服务的端口：连接、一键启动、探测都用它，默认 9000，也可以换成别的空闲端口。"
+      },
+      "service_warmup": {
+        "type": "bool",
+        "description": "启动时运行官方预热（不推荐）",
+        "hint": "预热会让启动多花约 10 多秒，但开启实测，语音质量也几乎无差别。默认关闭。",
+        "default": false
+      },
+      "auto_start_service": {
+        "description": "启用插件时自动拉起服务",
+        "type": "bool",
+        "default": true,
+        "hint": "默认开启,且自动休眠服务依赖于此选项开启"
+      },
+      "preload_on_load": {
+        "type": "bool",
+        "description": "启动 AstrBot 时预加载服务（推荐开启）",
+        "hint": "开启后首条语音更快；单实例锁保证只会拉起一个服务。关闭则启动不占内存，首条语音多等约 3 秒。",
+        "default": true
+      },
+      "idle_stop_minutes": {
+        "type": "int",
+        "description": "自动休眠服务（分钟，0=永不休眠）",
+        "hint": "最低 1 分钟；填 0 表示永不休眠、服务常驻。在语音合成结束后，等待时间内没有新的语音合成，就会自动休眠本地服务释放显存。如果准备休眠时有新合成，会顺延，但最多只再顺延一个等待时间：例如设 5 分钟，最长 10 分钟就一定休眠一次，防止一直顺延导致服务一直开启。如果顺延时间到点还在合成，会等这次合成结束立刻休眠。休眠后新的语音请求会自动启动（约 2~3 秒）；若显存不足会先等 5 秒再决定是否放弃。",
+        "default": 5,
+        "min": 0,
+        "max": 1440,
+        "step": 1
+      },
+      "voice_id": {
+        "description": "音色 ID",
+        "type": "string",
+        "default": "",
+        "hint": "留空 = 自动使用服务端第一个音色；有多个时建议明确填写，例如 my-voice。"
+      },
+      "timeout": {
+        "description": "本地最长等待（秒）",
+        "type": "int",
+        "default": 90,
+        "hint": "单次本地合成的最长等待。如果单次合成超长文本，需要时间会很长，可能超出等待时间。合成会被截停，转为发送文字。默认90s预估可以合成约150字的语音"
+      }
+    }
   },
   "tts_probability": {
     "description": "触发概率（%）",
     "type": "int",
     "default": 50,
     "hint": "每条符合条件的回复按此概率转语音。0 = 永不触发，100 = 必定触发。"
-  },
-  "voice_id": {
-    "description": "音色 ID",
-    "type": "string",
-    "default": "",
-    "hint": "留空 = 自动使用服务端第一个音色；有多个时建议明确填写，例如 my-voice。"
   },
   "min_length": {
     "description": "最短合成字数",
@@ -118,23 +209,41 @@
     "default": "",
     "hint": "优先级最高，填了就用它，忽略自动指令和预设。例：「语气温柔些，语速放慢，像在耳边说话」。"
   },
-  "speed_ratio": {
-    "description": "语速（-50 ~ 100）",
-    "type": "int",
-    "default": 0,
-    "hint": "正数=更快，负数=更慢。±50 即 0.5 倍 / 1.5 倍。"
+  "speed": {
+    "description": "语速（0.5x ~ 2.0x）",
+    "type": "float",
+    "default": 1.0,
+    "min": 0.5,
+    "max": 2.0,
+    "step": 0.05,
+    "hint": "1.0 = 原速；低于 1 更慢，高于 1 更快。推荐 0.8~1.3，极端值可能影响自然度。"
   },
   "pitch_shift": {
     "description": "音调（-12 ~ +12 半音）",
     "type": "int",
     "default": 0,
-    "hint": "正数升高、负数降低，0 = 不变。变调不改时长；±4 内最自然，±12 会明显失真。"
+    "hint": "正数升高、负数降低，0 = 不变。变调不改时长；±4 内最自然，±12 会明显失真。",
+    "min": -12,
+    "max": 12,
+    "step": 1
+  },
+  "volume": {
+    "description": "音量（0.5 ~ 2.0）",
+    "type": "float",
+    "default": 1.0,
+    "min": 0.5,
+    "max": 2.0,
+    "step": 0.05,
+    "hint": "本地和云端共用。1.0 为原始音量；调高可能削波，调低不改变音色。"
   },
   "cfg_scale": {
-    "description": "引导强度（1.0 ~ 4.0）",
+    "description": "引导强度（1.0 ~ 10.0）",
     "type": "float",
     "default": 2.0,
-    "hint": "只在有语气指令时生效。1.0 最快但忽略指令；2.0~3.0 让语气标记真正起作用；超过 3 可能发硬。"
+    "hint": "只在有语气指令时生效。1.0 最快但忽略指令；2.0~4.0 是常用范围，再高语气更硬、也可能影响音质。",
+    "min": 1.0,
+    "max": 10.0,
+    "step": 0.1
   },
   "enable_auto_instruction": {
     "description": "自动生成语气指令",
@@ -148,26 +257,8 @@
     "default": "",
     "hint": "留空 = 用当前会话的聊天模型。填 provider ID 可指定更便宜/更快的模型。"
   },
-  "seed": {
-    "description": "随机种子",
-    "type": "int",
-    "default": 42,
-    "hint": "固定种子 = 同样文本生成同样音频（可复现）。"
-  },
-  "timeout": {
-    "description": "请求超时（秒）",
-    "type": "int",
-    "default": 30,
-    "hint": "单次合成的最长等待。"
-  },
-  "enable_tts_tool_minmax": {
-    "description": "工具调用也校验长度",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后 LLM 通过工具合成时也受上面 min_length / max_length 限制。"
-  },
   "enable_llm_response": {
-    "description": "保留文字（与语音重复）",
+    "description": "同时输出语音文字",
     "type": "bool",
     "default": false,
     "hint": "关闭（默认）= 群里只看到语音气泡；开启 = 文字和语音都发。"
@@ -190,3 +281,4 @@
     "hint": "语音合成失败时随机补发一句；留空则只发原文字，不提示。"
   }
 }
+

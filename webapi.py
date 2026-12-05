@@ -23,6 +23,7 @@ import base64
 import binascii
 import os
 import re
+import time
 import webbrowser
 from pathlib import Path
 
@@ -110,8 +111,36 @@ def register_web_apis(plugin) -> None:
         )
 
     # ------------------------------------------------------------- 状态
+    def is_cloud() -> bool:
+        return getattr(plugin, "backend_name", "local") == "cloud"
+
+    def tag() -> str:
+        return "[BreezeTTS][cloud]" if is_cloud() else "[BreezeTTS][local]"
+
+    cloud_voice_state = {"cache": {}, "fail_until": 0.0}
+
     async def status():
-        payload = await _run(manager().status)
+        if is_cloud():
+            healthy = await plugin.client.health()
+            payload = {
+                "backend": "cloud",
+                "service_running": False,
+                "healthy": bool(healthy),
+                "api": getattr(plugin, "cloud_base_url", ""),
+                "api_key_configured": bool(getattr(plugin, "cloud_api_key", "")),
+                "cloud_voice_library_url": "https://breezeblue.ai/zh/voice-library",
+                "cloud_clone_url": "https://breezeblue.ai/zh/app/voice-clone",
+                "port": 0,
+                "model_dir": "",
+                "model_name": "",
+                "webui": "",
+                "voice_id": getattr(plugin, "voice_id", ""),
+                "voice_name": getattr(plugin, "cloud_voice_name", ""),
+                "message": "Breeze Blue 云端模式" if healthy else "云端 API 不可达或配置不完整",
+            }
+        else:
+            payload = await _run(manager().status)
+            payload["backend"] = "local"
         # 页面只额外需要「当前音色」；端口/模型/目录在 status() 里已经有了，不再重复回
         payload["config"] = {"voice_id": getattr(plugin, "voice_id", "")}
         # 试听区要用的风格预设；文案与设置页保持一致
@@ -129,6 +158,17 @@ def register_web_apis(plugin) -> None:
 
     # ------------------------------------------------------------- 启动/停止
     async def start():
+        if is_cloud():
+            ok = bool(getattr(plugin, "cloud_api_key", "")) and bool(
+                getattr(plugin, "cloud_voice_id", "")
+            )
+            return jsonify({
+                "ok": ok,
+                "ready": False,
+                "backend": "cloud",
+                "message": "云端模式无需启动本地进程；请确认 API Key 与 voice_id"
+                if not ok else "云端配置已就绪（无本地进程可启动）",
+            })
         body = await request.get_json(silent=True) or {}
         payload = await _run(manager().start, str(body.get("model") or ""))
         if payload.get("ready"):
@@ -136,9 +176,24 @@ def register_web_apis(plugin) -> None:
         return jsonify(payload)
 
     async def stop():
+        if is_cloud():
+            return jsonify({
+                "ok": False,
+                "backend": "cloud",
+                "message": "云端模式没有本地进程可停止；切回 local 或停用插件即可",
+            }), 400
         return jsonify(await _run(manager().stop))
 
     async def restart():
+        if is_cloud():
+            healthy = await plugin.client.health()
+            return jsonify({
+                "ok": True,
+                "ready": False,
+                "healthy": bool(healthy),
+                "backend": "cloud",
+                "message": "云端模式只重置连接状态，没有本地进程可重启",
+            })
         body = await request.get_json(silent=True) or {}
         payload = await _run(manager().restart, str(body.get("model") or ""))
         if payload.get("ready"):
@@ -154,6 +209,36 @@ def register_web_apis(plugin) -> None:
             return jsonify({"ok": False, "message": "缺少 voice_id 参数"}), 400
         voice_id = str(raw).strip()
 
+        if is_cloud():
+            available = [
+                v.get("id") for v in await plugin.client.list_voices()
+                if isinstance(v, dict) and v.get("id")
+            ]
+            if voice_id and available and voice_id not in available:
+                return jsonify(
+                    {"ok": False, "message": f"云端没有这个音色：{voice_id}"}
+                ), 400
+            merged = dict(plugin.config)
+            cloud = dict(merged.get("cloud") or {})
+            cloud["voice_id"] = voice_id
+            merged["cloud"] = cloud
+            try:
+                plugin.config.save_config(merged)
+            except Exception:  # noqa: BLE001
+                return jsonify({"ok": False, "message": "保存配置失败，看一下 AstrBot 日志"}), 500
+            plugin.voice_id = voice_id
+            plugin.cloud_voice_id = voice_id
+            plugin.client.voice = voice_id
+            plugin.cloud_voice_name = await plugin.client.voice_name(voice_id) if voice_id else ""
+            cloud_voice_state["cache"].clear()
+            label = plugin.cloud_voice_name or voice_id
+            return jsonify({
+                "ok": True,
+                "voice_id": voice_id,
+                "voice_name": plugin.cloud_voice_name,
+                "message": f"云端音色已切换：{label or '（未配置）'}",
+            })
+
         available = [v["id"] for v in await _run(manager().voices)]
         if voice_id and available and voice_id not in available:
             return jsonify(
@@ -161,7 +246,10 @@ def register_web_apis(plugin) -> None:
             ), 400
 
         merged = dict(plugin.config)
-        merged["voice_id"] = voice_id
+        local = dict(merged.get("local") or {})
+        local["voice_id"] = voice_id
+        merged["local"] = local
+        merged.pop("voice_id", None)
         try:
             plugin.config.save_config(merged)
         except Exception:  # noqa: BLE001
@@ -178,6 +266,100 @@ def register_web_apis(plugin) -> None:
 
     # ------------------------------------------------------------- 音色库
     async def voices():
+        if is_cloud():
+            try:
+                page = max(1, int(request.args.get("page", "1")))
+            except (TypeError, ValueError):
+                page = 1
+            try:
+                page_size = max(1, min(int(request.args.get("page_size", "5")), 50))
+            except (TypeError, ValueError):
+                page_size = 5
+            voice_type = str(request.args.get("voice_type") or "all").strip().lower()
+            if voice_type not in {"all", "personal", "default"}:
+                voice_type = "all"
+            search = str(request.args.get("search") or "").strip()
+            token = str(request.args.get("next_page_token") or "").strip()
+            refresh = str(request.args.get("refresh") or "").lower() in {
+                "1",
+                "true",
+                "yes",
+            }
+            cache_key = (voice_type, page, page_size, search, token)
+            now = time.monotonic()
+            state = cloud_voice_state
+            cached = state["cache"].get(cache_key)
+            if not refresh:
+                if cached and now - cached[0] < 10:
+                    return jsonify(cached[1])
+                if now < state["fail_until"]:
+                    if cached:
+                        payload = dict(cached[1])
+                        payload["cached"] = True
+                        return jsonify(payload)
+                    return jsonify({
+                        "ok": True,
+                        "backend": "cloud",
+                        "current": getattr(plugin, "voice_id", ""),
+                        "voices": [],
+                        "page": page,
+                        "has_more": False,
+                        "next_page_token": "",
+                        "page_size": page_size,
+                        "error": True,
+                    })
+            data = await plugin.client.voices_page(
+                search=search,
+                voice_type=voice_type,
+                page=page,
+                page_size=page_size,
+                token=token,
+            )
+            if data.get("error"):
+                state["fail_until"] = now + 15
+                if cached and not refresh:
+                    payload = dict(cached[1])
+                    payload["cached"] = True
+                    return jsonify(payload)
+                return jsonify({
+                    "ok": True,
+                    "backend": "cloud",
+                    "current": getattr(plugin, "voice_id", ""),
+                    "voices": [],
+                    "page": page,
+                    "has_more": False,
+                    "next_page_token": "",
+                    "page_size": page_size,
+                    "error": True,
+                })
+            items = data.get("voices", [])
+            payload = {
+                "ok": True,
+                "backend": "cloud",
+                "current": getattr(plugin, "voice_id", ""),
+                "voices_dir": "",
+                "voices": [
+                    {
+                        "id": v.get("id"),
+                        "name": v.get("name", ""),
+                        "origin": v.get("origin", ""),
+                        "language": v.get("language", ""),
+                        "seconds": 0,
+                    }
+                    for v in items if isinstance(v, dict)
+                ],
+                "page": data.get("page", page),
+                "has_more": bool(data.get("has_more")),
+                "next_page_token": data.get("next_page_token", ""),
+                "page_size": page_size,
+                "error": False,
+            }
+            state["cache"][cache_key] = (now, payload)
+            if len(state["cache"]) > 60:
+                oldest = sorted(state["cache"].items(), key=lambda item: item[1][0])[:20]
+                for key, _ in oldest:
+                    state["cache"].pop(key, None)
+            return jsonify(payload)
         details = await _run(manager().voice_details)
         folder = await _run(manager().voices_dir)
         return jsonify({
@@ -189,6 +371,11 @@ def register_web_apis(plugin) -> None:
 
     async def voice_add():
         """克隆新音色：只收 WAV（Breeze 只认 WAV，其它格式会被它拒掉）。"""
+        if is_cloud():
+            return jsonify({
+                "ok": False,
+                "message": "云端模式的音色请在 Breeze Blue 控制台创建/克隆，插件不代理上传",
+            }), 400
         body = await request.get_json(silent=True) or {}
         name = str(body.get("name") or "").strip()
         ref_text = str(body.get("ref_text") or "").strip()
@@ -239,6 +426,11 @@ def register_web_apis(plugin) -> None:
         })
 
     async def voice_delete():
+        if is_cloud():
+            return jsonify({
+                "ok": False,
+                "message": "云端模式的音色请在 Breeze Blue 控制台删除",
+            }), 400
         body = await request.get_json(silent=True) or {}
         vid = str(body.get("id") or "").strip()
         if not NAME_RE.match(vid):
@@ -275,11 +467,12 @@ def register_web_apis(plugin) -> None:
             text = text[:60]
         voice_id = str(body.get("voice_id") or "").strip() or None
         try:
-            speed = int(body.get("speed") or 0)
+            speed_mult = float(body.get("speed") or 1.0)
             pitch = int(body.get("pitch") or 0)
         except (TypeError, ValueError):
-            return jsonify({"ok": False, "message": "语速/音高要是整数"}), 400
-        speed = max(-50, min(100, speed))
+            return jsonify({"ok": False, "message": "语速要是 0.5~2.0 的数字，音高要是整数"}), 400
+        speed_mult = max(0.5, min(2.0, speed_mult))
+        speed = round((speed_mult - 1.0) * 100)
         pitch = max(-12, min(12, pitch))
 
         # 语气：自定义指令优先，其次是页面选的风格预设，都没有才用插件当前设置
@@ -303,13 +496,13 @@ def register_web_apis(plugin) -> None:
                     voice=voice_id,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.debug(f"[BreezeTTS] 试听合成异常：{exc}")
+                logger.debug(f"{tag()} 试听合成异常：{exc}")
                 return None
 
         wav = await do_synth(cfg)
         if not wav and cfg > 1.0:
             # 带引导的请求在显卡繁忙时可能超时；退回不带引导再试一次
-            logger.info("[BreezeTTS] 试听超时/失败，改用不带引导的快速模式重试")
+            logger.debug(f"{tag()} 试听超时/失败，改用不带引导的快速模式重试")
             wav = await do_synth(1.0)
         if not wav:
             return jsonify({"ok": False, "message": "合成失败：服务没返回音频（看服务是否在线）"}), 500
@@ -319,9 +512,30 @@ def register_web_apis(plugin) -> None:
             "bytes": len(wav),
         })
 
+    async def open_external():
+        """在系统浏览器打开官方页面（iframe 内 target=_blank 常被沙箱拦截）。"""
+        body = await request.get_json(silent=True) or {}
+        url = str(body.get("url") or "").strip()
+        allowed = {
+            "https://breezeblue.ai/zh/voice-library",
+            "https://breezeblue.ai/zh/app/voice-clone",
+        }
+        if url not in allowed:
+            return jsonify({"ok": False, "message": "不支持的跳转地址"}), 400
+        try:
+            await _run(webbrowser.open, url)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"ok": False, "message": f"打开失败：{type(exc).__name__}"}), 500
+        return jsonify({"ok": True, "message": f"已在默认浏览器打开：{url}"})
+
     # ------------------------------------------------------------- 打开模型界面
     async def open_webui():
         """用默认浏览器打开 Breeze 自带的 WebUI（页面里 window.open 常被挡）。"""
+        if is_cloud():
+            return jsonify({
+                "ok": False,
+                "message": "云端模式没有本地 WebUI；请在 Breeze Blue 控制台管理音色",
+            }), 400
         st = await _run(manager().status)
         url = st.get("webui") or st.get("api") or ""
         if not url:
@@ -335,6 +549,7 @@ def register_web_apis(plugin) -> None:
         return jsonify({"ok": True, "message": f"已在默认浏览器打开：{url}"})
 
     add("status", status, ["GET"], "本地服务状态")
+    add("open_external", open_external, ["POST"], "打开官方音色页面")
     add("open_webui", open_webui, ["POST"], "用默认浏览器打开模型界面")
     add("start", start, ["POST"], "启动本地服务")
     add("stop", stop, ["POST"], "停止本地服务")

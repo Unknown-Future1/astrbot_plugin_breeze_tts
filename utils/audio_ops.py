@@ -133,6 +133,26 @@ def _build_wav(samples, sample_rate: int) -> bytes:
     return header + pcm
 
 
+def adjust_volume(wav_bytes: bytes, volume: float) -> bytes | None:
+    """线性调整 WAV 音量，不改变音色/时长。"""
+    try:
+        value = max(0.01, min(float(volume), 2.0))
+    except (TypeError, ValueError):
+        return wav_bytes
+    if abs(value - 1.0) < 1e-6:
+        return wav_bytes
+    try:
+        samples, sample_rate = _parse_wav(wav_bytes)
+        if _HAS_NUMPY:
+            arr = np.clip(np.asarray(samples, dtype=np.float32) * value, -1.0, 1.0)
+            samples = arr.tolist()
+        else:
+            samples = [max(-1.0, min(1.0, s * value)) for s in samples]
+        return _build_wav(samples, sample_rate)
+    except Exception:  # noqa: BLE001
+        return wav_bytes
+
+
 # ================================================================ WSOLA 变速
 
 def _wsola(x, factor: float):
@@ -324,7 +344,7 @@ def _safe_int(value, default: int = 0) -> int:
     try:
         return int(float(value))
     except (TypeError, ValueError):
-        logger.warning(f"[BreezeTTS] 后处理参数无法解析为数字：{value!r}，按 0 处理")
+        logger.warning(f"[BreezeTTS][audio] 后处理参数无法解析为数字：{value!r}，按 0 处理")
         return default
 
 
@@ -355,7 +375,7 @@ def process(wav_bytes: bytes, speed_ratio: int = 0,
         return wav_bytes
 
     if not _HAS_NUMPY:
-        logger.warning("[BreezeTTS] 环境缺少 numpy，跳过语速/音调后处理")
+        logger.warning("[BreezeTTS][audio] 环境缺少 numpy，跳过语速/音调后处理")
         return wav_bytes
 
     try:
@@ -388,18 +408,18 @@ def process(wav_bytes: bytes, speed_ratio: int = 0,
         elapsed_ms = (_time.perf_counter() - started) * 1000
         new_seconds = arr.shape[0] / float(sample_rate or 24000)
 
-        logger.info(
-            f"[BreezeTTS] 后处理完成：{', '.join(notes)}"
+        logger.debug(
+            f"[BreezeTTS][audio] 后处理完成：{', '.join(notes)}"
             f" | {original_seconds:.2f}s → {new_seconds:.2f}s | 耗时 {elapsed_ms:.0f} ms"
         )
         return out
 
     except ValueError as exc:
         # 数据本身不合法（不是单声道、位深不支持…）：保留原音频
-        logger.warning(f"[BreezeTTS] WAV 后处理跳过：{exc}")
+        logger.warning(f"[BreezeTTS][audio] WAV 后处理跳过：{exc}")
         return wav_bytes
     except Exception as exc:  # noqa: BLE001
-        logger.error(f"[BreezeTTS] WAV 后处理异常：{exc}")
+        logger.error(f"[BreezeTTS][audio] WAV 后处理异常：{exc}")
         return wav_bytes
 
 
@@ -424,3 +444,4 @@ def concat_wavs(wav_bytes_list: list[bytes], gap_ms: int = 350) -> bytes | None:
         if idx < len(wav_bytes_list) - 1 and gap:
             out.extend(gap)
     return _build_wav(out, sr) if out else None
+

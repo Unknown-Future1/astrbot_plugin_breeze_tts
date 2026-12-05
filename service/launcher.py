@@ -475,7 +475,7 @@ class ServiceManager:
                 candidate.relative_to(root.resolve(strict=False))
                 return candidate
             except (ValueError, OSError):
-                logger.debug(f"[BreezeTTS] 服务的音色目录不在模型目录内，忽略：{running}")
+                logger.debug(f"[BreezeTTS][local] 服务的音色目录不在模型目录内，忽略：{running}")
 
         now = time.monotonic()
         stamp, cached = self._voices_cache
@@ -1100,3 +1100,4 @@ class ServiceManager:
             return []
         rows = [row.rstrip() for row in raw.splitlines() if row.strip()]
         return rows[-max(1, min(500, lines)):]
+

@@ -34,15 +34,15 @@ class BreezeTTSClient:
         api_base: str = "",
         voice: str = "",
         cfg_scale: float = 2.0,
-        seed: int = 42,
-        timeout: int = 30,
+        timeout: int = 90,
+        volume: float = 1.0,
     ) -> None:
         # 留空表示「还没确定」，等 initialize 里自动探测
         self.api_base = (api_base or "").rstrip("/")
         self.voice = voice or ""
         self.cfg_scale = cfg_scale
-        self.seed = seed
         self.timeout = timeout
+        self.volume = volume
 
     # ---------------------------------------------------------------- 探活
     async def _health_at(self, base: str, timeout: float = 1.5) -> bool:
@@ -118,6 +118,10 @@ class BreezeTTSClient:
         if fixed is not None:
             wav = fixed
 
+        adjusted = audio_ops.adjust_volume(wav, self.volume)
+        if adjusted is not None:
+            wav = adjusted
+
         return wav
 
     async def _request_wav(
@@ -133,7 +137,6 @@ class BreezeTTSClient:
             "response_format": "wav",
             "stream_format": "audio",
             "cfg_scale": self.cfg_scale if cfg_scale is None else cfg_scale,
-            "seed": self.seed,
         }
         chosen = voice if voice is not None else self.voice
         if chosen:
@@ -154,36 +157,36 @@ class BreezeTTSClient:
                         if resp.status == 200:
                             wav = await resp.read()
                             if not wav:
-                                logger.warning("[BreezeTTS] 服务返回空音频")
+                                logger.warning("[BreezeTTS][local] 服务返回空音频")
                                 return None
                             return wav
 
                         if resp.status == 409:
-                            body = await resp.text()
                             if attempt < len(delays):
                                 logger.debug(
-                                    f"[BreezeTTS] 服务忙(409)，{delays[attempt]}s 后重试 "
-                                    f"({attempt + 1}/{attempts}) {body[:80]}"
+                                    f"[BreezeTTS][local] 服务忙(409)，{delays[attempt]}s 后重试 "
+                                    f"({attempt + 1}/{attempts})"
                                 )
                                 await asyncio.sleep(delays[attempt])
                                 continue
-                            logger.warning("[BreezeTTS] 服务持续繁忙(409)，放弃本次合成")
+                            logger.warning("[BreezeTTS][local] 服务持续繁忙(409)，放弃本次合成")
                             return None
 
                         body = await resp.text()
                         logger.error(
-                            f"[BreezeTTS] 合成失败 HTTP {resp.status}: {body[:200]}"
+                            f"[BreezeTTS][local] 合成失败：HTTP {resp.status}"
+                            f"（响应 {len(body)} 字节）"
                         )
                         return None
 
             except asyncio.TimeoutError:
-                logger.error(f"[BreezeTTS] 请求超时（{self.timeout}s）")
+                logger.error(f"[BreezeTTS][local] 请求超时（{self.timeout}s）")
                 return None
             except aiohttp.ClientError as exc:
-                logger.error(f"[BreezeTTS] 网络错误: {exc}")
+                logger.error(f"[BreezeTTS][local] 网络错误：{exc}")
                 return None
             except Exception as exc:  # noqa: BLE001
-                logger.error(f"[BreezeTTS] 请求异常: {exc}")
+                logger.error(f"[BreezeTTS][local] 请求异常：{exc}")
                 return None
 
         return None
@@ -206,3 +209,4 @@ class BreezeTTSClient:
     def to_base64(wav: bytes) -> str:
         """转成 AstrBot 的 Record.fromBase64 需要的字符串"""
         return base64.b64encode(wav).decode("utf-8")
+

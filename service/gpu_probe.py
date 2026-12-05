@@ -10,8 +10,6 @@ PDH 首次读取要加载计数器提供者（约 0.3~0.4 秒），之后基本 
 
 from __future__ import annotations
 
-import time
-
 from astrbot.api import logger
 
 DEFAULT_MARGIN_MB = 0
@@ -67,10 +65,10 @@ class GpuProbe:
         if self.total_mb <= 0:
             self.backend = "none"
         if self.backend == "none":
-            logger.info("[BreezeTTS] 显存探测不可用（非 Windows 或缺少计数器）")
+            logger.info("[BreezeTTS][local] 显存探测不可用（非 Windows 或缺少计数器）")
         else:
             logger.info(
-                f"[BreezeTTS] 显存探测就绪：backend={self.backend}，"
+                f"[BreezeTTS][local] 显存探测就绪：backend={self.backend}，"
                 f"总容量 {self.total_mb} MB，余量阈值 {self.margin_mb} MB"
             )
 
@@ -96,7 +94,7 @@ class GpuProbe:
                 return None
             return int(max(data.values()) / 1024**2)
         except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[BreezeTTS] 读取显存失败：{exc}")
+            logger.debug(f"[BreezeTTS][local] 读取显存失败：{exc}")
             return None
 
     def free_mb(self) -> int | None:
@@ -104,3 +102,4 @@ class GpuProbe:
         if used is None:
             return None
         return max(0, self.total_mb - used - self.margin_mb)
+
