@@ -699,3 +699,7 @@ a.link-btn:hover {
   background: linear-gradient(135deg, #6ea8fe, #9b7bf7);
   font-weight: 700;
 }
+
+.cloud-voice-hint {
+  margin: 0 0 8px;
+}
