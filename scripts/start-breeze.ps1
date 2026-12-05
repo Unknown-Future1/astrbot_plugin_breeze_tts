@@ -335,7 +335,9 @@ try {
     Write-Host ("        ok  音色 {0} 个: {1}" -f $voices.Count, (($voices | ForEach-Object { $_.BaseName }) -join ', ')) -ForegroundColor Green
 
     $webuiArgs = if ($NoWebui) { @() } else { @('--webui') }
-    $argList = @($ModelPath, '--port', $Port, '--parallel', $Parallel_, '--voices-dir', $VoicesDir) + $webuiArgs
+    $quotedModel = '"' + $ModelPath + '"'
+    $quotedVoices = '"' + $VoicesDir + '"'
+    $argList = @($quotedModel, '--port', "$Port", '--parallel', "$Parallel_", '--voices-dir', $quotedVoices) + $webuiArgs
 
     if ($DryRun) {
         Write-Host ''

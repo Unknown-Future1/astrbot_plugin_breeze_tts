@@ -7,6 +7,7 @@ const state = {
   cloudPage: 1,
   cloudPageSize: 5,
   cloudHasMore: false,
+  cloudPageTokens: {},
   cloudVoiceType: "personal",
   localPage: 1,
   localPageSize: 5,
@@ -200,6 +201,11 @@ function renderCloudVoices(payload) {
   state.voicesAt = Date.now();
   state.cloudPage = Number(payload && payload.page) || state.cloudPage || 1;
   state.cloudHasMore = Boolean(payload && payload.has_more);
+  if (state.cloudHasMore && payload && payload.next_page_token) {
+    state.cloudPageTokens[state.cloudPage + 1] = payload.next_page_token;
+  } else {
+    delete state.cloudPageTokens[state.cloudPage + 1];
+  }
 
   const tbody = $("cloud-voice-body");
   if (!tbody) return;
@@ -264,13 +270,16 @@ async function loadVoices(force, page, refresh) {
   if (!force && fresh) return;
   if (!refresh && Date.now() < state.voicesCooldownUntil) return;
   const cloud = state.status && state.status.backend === "cloud";
+  const targetPage = page || state.cloudPage || 1;
+  const token = cloud ? (state.cloudPageTokens[targetPage] || "") : "";
   state.voicesLoading = true;
   try {
     const payload = await apiGet("voices", cloud ? {
-      page: page || state.cloudPage || 1,
+      page: targetPage,
       page_size: state.cloudPageSize,
       search: ($("cloud-voice-search")?.value || "").trim(),
       voice_type: state.cloudVoiceType,
+      next_page_token: token,
       refresh: refresh ? "1" : "0",
     } : {});
     if (cloud) renderCloudVoices(payload);
@@ -412,8 +421,17 @@ function applyCloudVoiceTab() {
   });
 }
 
+function updateDownloadHint(st) {
+  const box = $("download-hint");
+  if (!box) return;
+  box.textContent = st.downloads_dir
+    ? `试听音频可下载（播放器「⋮」→ 下载），默认存到 ${st.downloads_dir}；浏览器若改过下载位置以浏览器为准`
+    : "试听音频可下载（播放器「⋮」→ 下载）";
+}
+
 function renderCloudStatus(st) {
   applyCloudVoiceTab();
+  updateDownloadHint(st);
   $("cloud-api").textContent = st.api || "—";
   $("cloud-key-state").textContent = st.api_key_configured ? "API Key · 已配置" : "API Key · 未配置";
   const current = (st.config && st.config.voice_id) || "";
@@ -482,12 +500,7 @@ function renderStatus(st) {
   $("fact-model").textContent = st.model_name
     ? `${st.model_name}${st.model_size ? `（${st.model_size}）` : ""}`
     : "没找到 .gguf";
-  const downloadHint = $("download-hint");
-  if (downloadHint) {
-    downloadHint.textContent = st.downloads_dir
-      ? `试听音频可下载（播放器「⋮」→ 下载），默认存到 ${st.downloads_dir}；浏览器若改过下载位置以浏览器为准`
-      : "试听音频可下载（播放器「⋮」→ 下载）";
-  }
+  updateDownloadHint(st);
 
   $("service-hint").textContent = st.healthy
     ? `服务在 ${st.api} 上正常响应`
@@ -630,9 +643,9 @@ function selectedModel() {
 
 /* ------------------------------------------------------------------ 事件 */
 
-$("refresh-btn").addEventListener("click", () => {
-  refresh();
-  loadVoices(true);
+$("refresh-btn").addEventListener("click", async () => {
+  await refresh();
+  await loadVoices(true);
 });
 
 $("start-btn").addEventListener("click", () =>
@@ -733,7 +746,10 @@ $("cloud-voice-body").addEventListener("click", (e) => {
   if (btn) setVoice(btn.dataset.cloudUse);
 });
 $("cloud-voice-search").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") loadVoices(true, 1, true);
+  if (e.key === "Enter") {
+    state.cloudPageTokens = {};
+    loadVoices(true, 1, true);
+  }
 });
 document.querySelectorAll("[data-cloud-type]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -741,11 +757,15 @@ document.querySelectorAll("[data-cloud-type]").forEach((btn) => {
     if (next === state.cloudVoiceType) return;
     state.cloudVoiceType = next;
     state.cloudPage = 1;
+    state.cloudPageTokens = {};
     applyCloudVoiceTab();
     loadVoices(true, 1, true);
   });
 });
-$("cloud-voice-search-btn").addEventListener("click", () => loadVoices(true, 1, true));
+$("cloud-voice-search-btn").addEventListener("click", () => {
+  state.cloudPageTokens = {};
+  loadVoices(true, 1, true);
+});
 $("cloud-refresh-btn").addEventListener("click", () => loadVoices(true, state.cloudPage, true));
 $("cloud-first-btn").addEventListener("click", () => loadVoices(true, 1, true));
 $("cloud-prev-btn").addEventListener("click", () => {
@@ -787,15 +807,17 @@ $("native-link").addEventListener("click", async (e) => {
   }
 });
 
-document.addEventListener("visibilitychange", () => {
+document.addEventListener("visibilitychange", async () => {
   if (!document.hidden) {
-    refresh();
-    loadVoices(true);
+    await refresh();
+    await loadVoices(true);
   }
 });
 
-refresh();
-loadVoices(true);
+(async () => {
+  await refresh();
+  await loadVoices(true);
+})();
 state.timer = setInterval(() => {
   if (!document.hidden) refresh();
 }, 3000);

@@ -210,14 +210,6 @@ def register_web_apis(plugin) -> None:
         voice_id = str(raw).strip()
 
         if is_cloud():
-            available = [
-                v.get("id") for v in await plugin.client.list_voices()
-                if isinstance(v, dict) and v.get("id")
-            ]
-            if voice_id and available and voice_id not in available:
-                return jsonify(
-                    {"ok": False, "message": f"云端没有这个音色：{voice_id}"}
-                ), 400
             merged = dict(plugin.config)
             cloud = dict(merged.get("cloud") or {})
             cloud["voice_id"] = voice_id
@@ -499,18 +491,23 @@ def register_web_apis(plugin) -> None:
                 logger.debug(f"{tag()} 试听合成异常：{exc}")
                 return None
 
-        wav = await do_synth(cfg)
-        if not wav and cfg > 1.0:
-            # 带引导的请求在显卡繁忙时可能超时；退回不带引导再试一次
-            logger.debug(f"{tag()} 试听超时/失败，改用不带引导的快速模式重试")
-            wav = await do_synth(1.0)
-        if not wav:
-            return jsonify({"ok": False, "message": "合成失败：服务没返回音频（看服务是否在线）"}), 500
-        return jsonify({
-            "ok": True,
-            "audio_b64": plugin.client.to_base64(wav),
-            "bytes": len(wav),
-        })
+        if not await plugin.begin_synth():
+            return jsonify({"ok": False, "message": "服务未就绪，试听暂不可用"}), 503
+        try:
+            wav = await do_synth(cfg)
+            if not wav and cfg > 1.0:
+                # 带引导的请求在显卡繁忙时可能超时；退回不带引导再试一次
+                logger.debug(f"{tag()} 试听超时/失败，改用不带引导的快速模式重试")
+                wav = await do_synth(1.0)
+            if not wav:
+                return jsonify({"ok": False, "message": "合成失败：服务没返回音频（看服务是否在线）"}), 500
+            return jsonify({
+                "ok": True,
+                "audio_b64": plugin.client.to_base64(wav),
+                "bytes": len(wav),
+            })
+        finally:
+            plugin.end_synth()
 
     async def open_external():
         """在系统浏览器打开官方页面（iframe 内 target=_blank 常被沙箱拦截）。"""

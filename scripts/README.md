@@ -68,7 +68,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-breeze.ps1 "D:\Breez
 ├── breeze-tts-2-q8_0.gguf                        ← 模型（两层内都能找到）
 ├── breeze-tts-2-v0.1.6-windows-x64-vulkan\        ← 服务程序（两层内都能找到）
 │   └── breeze-server.exe
-├── voice\                                         ← 音色目录（优先用这个）
+├── voices\                                        ← 音色目录（优先用这个）
 │   ├── ds-voice.breeze
 │   └── xiaojing-voice.breeze
 └── logs\                                          ← 脚本自己写日志的地方

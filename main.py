@@ -455,14 +455,15 @@ class BreezeTTSPlugin(Star):
         if not audio_ops._HAS_NUMPY and (self.speed_ratio or self.pitch_shift):
             logger.warning(f"{self._tag} 环境缺少 numpy，语速/音调后处理将不生效")
 
-        # clone_tts 工具随着插件启用，不再单独开关
-        tool = BreezeTTSTool(plugin=self)
-        tool.description = (
-            "把文本转成语音发出去。当用户想听声音、让你说句话、或要求用语音回答时调用。"
-            f"text 是你要说的内容，长度需在 {self.min_length}~{self.max_total_chars} 字之间；"
-            "context_texts 是你希望的说话风格（可选）。"
-        )
-        self.context.add_llm_tools(tool)
+        # clone_tts 工具：总开关关闭时完全不注册
+        if self.enable_tts:
+            tool = BreezeTTSTool(plugin=self)
+            tool.description = (
+                "把文本转成语音发出去。当用户想听声音、让你说句话、或要求用语音回答时调用。"
+                f"text 是你要说的内容，长度需在 {self.min_length}~{self.max_total_chars} 字之间；"
+                "context_texts 是你希望的说话风格（可选）。"
+            )
+            self.context.add_llm_tools(tool)
 
         # 「服务控制」页的接口（选目录 / 起停服务）
         try:
@@ -695,6 +696,8 @@ class BreezeTTSPlugin(Star):
         self._cancel_idle_timers()
         if self._prewarm_task is not None and not self._prewarm_task.done():
             self._prewarm_task.cancel()
+        if self._auto_start_task is not None and not self._auto_start_task.done():
+            self._auto_start_task.cancel()
         if self.backend_name == "cloud":
             logger.info(f"{self._tag} 插件已停用/卸载（云端模式无本地进程）")
             return
@@ -1079,7 +1082,10 @@ class BreezeTTSPlugin(Star):
         parts = list(await asyncio.gather(*(_one(seg) for seg in segments)))
         if any(p is None for p in parts):
             return None
-        return audio_ops.concat_wavs(parts, gap_ms=self.split_gap_ms)
+        joined = audio_ops.concat_wavs(parts, gap_ms=self.split_gap_ms)
+        if joined is None:
+            return None
+        return audio_ops.normalize_wav(joined, pad_ms=80, lead_ms=250) or joined
 
     async def synthesize(
         self,
@@ -1192,6 +1198,9 @@ class BreezeTTSPlugin(Star):
                     logger.debug(f"{self._tag} 已按工具文本统一发送「文字 + 语音」")
                 else:
                     logger.warning(f"{self._tag} 工具文本配音失败，只发文字")
+                    result.chain = [Comp.Plain(tool_text)]
+                    if self.fail_reply_texts:
+                        result.chain.append(Comp.Plain(f"\n{self.fail_reply()}"))
                 return
 
             # 只处理 LLM 产出（跳过指令返回等）
@@ -1340,6 +1349,8 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
         if not await self.plugin.begin_synth():
             return None
         try:
+            if self.plugin.backend_name == "local" and not self.plugin.voice_id:
+                await self.plugin._refresh_voice()
             return await self.plugin.synth_wav(text, instruction, cfg)
         finally:
             self.plugin.end_synth()
@@ -1359,6 +1370,8 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
     ) -> ToolExecResult:
         if not self.plugin:
             return "插件未正确初始化"
+        if not self.plugin.enable_tts:
+            return "语音合成已关闭"
         text = str(kwargs.get("text") or "").strip()
         if not text:
             return "文本不能为空"
@@ -1368,6 +1381,8 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
             return f"文本长度超过上限 {limit}，跳过语音合成"
         if len(text) < self.plugin.min_length:
             return f"文本长度低于下限 {self.plugin.min_length}，跳过语音合成"
+        if self.plugin.hit_blocked(text):
+            return "文本包含屏蔽词，跳过语音合成"
 
         instruction = str(kwargs.get("context_texts") or "").strip()
         if not instruction:
