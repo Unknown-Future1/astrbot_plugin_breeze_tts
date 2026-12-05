@@ -76,12 +76,11 @@ class BreezeCloudClient:
         to = aiohttp.ClientTimeout(total=timeout)
         try:
             async with aiohttp.ClientSession(timeout=to, trust_env=False) as session:
-                for path in ("/voices", "/models"):
+                for path in ("/models",):
                     try:
                         async with session.get(
                             f"{self.api_base}{path}",
                             headers=self._headers(),
-                            params={"page_size": "1"} if path == "/voices" else None,
                             allow_redirects=False,
                             timeout=to,
                         ) as resp:

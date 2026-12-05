@@ -12,7 +12,7 @@ const state = {
   localPageSize: 5,
   timer: null,
   voicesTimer: null,
-  officialVoicesTimer: null,
+  personalVoicesTimer: null,
   voicesLoading: false,
   voicesCooldownUntil: 0,
   voicesAt: 0,
@@ -802,18 +802,15 @@ state.timer = setInterval(() => {
 state.voicesTimer = setInterval(() => {
   if (document.hidden || state.busy) return;
   if (!state.status || !state.status.healthy) return;
-  if (state.status.backend === "cloud") {
-    if (state.cloudVoiceType !== "personal") return;
-    loadVoices(true, state.cloudPage);
-  } else {
-    loadVoices(true, state.localPage);
-  }
+  if (state.status.backend === "cloud") return;
+  loadVoices(true, state.localPage);
 }, 3000);
-state.officialVoicesTimer = setInterval(() => {
+state.personalVoicesTimer = setInterval(() => {
   if (document.hidden || state.busy) return;
   if (!state.status || !state.status.healthy) return;
   if (state.status.backend !== "cloud") return;
-  if (state.cloudVoiceType !== "default") return;
+  if (state.cloudVoiceType !== "personal") return;
   loadVoices(true, state.cloudPage);
-}, 20000);
+}, 10000);
+
 
