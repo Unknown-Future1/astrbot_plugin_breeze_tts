@@ -2,9 +2,10 @@
 
 - 测试日期：2026-12-09
 - 插件版本：1.4.1
-- 环境：Windows 11 / RTX 3060 Laptop 12 GB / AstrBot 4.29.4
+- 环境：Windows 11 / RTX 3060 Laptop 12 GB / AstrBot 4.30.3
 - 本地模型：`breeze-tts-2-q8_0.gguf`（Breeze-TTS-2 v0.1.6）
 - 云端：Breeze Blue 官方 API
+- 兼容性：AstrBot 4.30.3 启动加载、工具注册、服务页接口、云端就绪均已验证
 - 自动化脚本：
   - `_tests/test_140_full.py`
   - `_tests/test_followup_141.py`
