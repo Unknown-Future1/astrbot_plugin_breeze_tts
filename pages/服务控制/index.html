@@ -87,9 +87,8 @@
 
       <div class="cloud-actions">
         <button type="button" class="primary" id="cloud-test-btn">测试连接</button>
-        <button type="button" class="ghost" id="cloud-refresh-btn">刷新音色</button>
-        <button type="button" class="ghost" id="cloud-library-link" data-url="https://breezeblue.ai/zh/voice-library">官方音色库</button>
-        <button type="button" class="ghost" id="cloud-clone-link" data-url="https://breezeblue.ai/zh/app/voice-clone">去克隆音色</button>
+        <button type="button" class="ghost" id="cloud-clone-link" data-url="https://breezeblue.ai/zh/app/voice-clone">去官方页面看看</button>
+        <button type="button" class="ghost" id="cloud-api-key-link" data-url="https://breezeblue.ai/zh/app/developer/api-keys">获取 API Key</button>
       </div>
 
       <p class="mini-note">
@@ -135,7 +134,7 @@
       </p>
       <div class="row">
         <label class="field">
-          <span>参考音频（WAV，≤10 MB）</span>
+          <span>参考音频（WAV，≤5 MB）</span>
           <input type="file" id="clone-file" accept=".wav,audio/wav" />
         </label>
         <label class="field">
@@ -162,13 +161,13 @@
     </article>
 
     <!-- ===================== 云端音色 ===================== -->
-    <article class="card" id="cloud-voices-card" hidden>
+    <article class="card studio" id="cloud-voices-card" hidden>
       <div class="card-head">
-        <h2 id="cloud-voices-heading">我的克隆音色</h2>
-        <span class="muted" id="cloud-voices-subtitle">我保存的克隆音色 · 只读</span>
+        <h2>音色工作台</h2>
+        <span class="muted">云端音色库 · 克隆 · 试听</span>
       </div>
 
-      <p class="mini-note cloud-voice-hint">音色列表需要从 Breeze Blue 云端查询，可能需要 5~30 秒，请稍候。</p>
+      <p class="mini-note cloud-voice-hint" id="cloud-voice-status">音色列表需要从 Breeze Blue 云端查询，可能需要 5~30 秒，请稍候。</p>
 
       <div class="voice-tabs" role="tablist" aria-label="云端音色库">
         <button type="button" class="voice-tab on" data-cloud-type="personal">我的克隆音色</button>
@@ -198,19 +197,58 @@
           </tbody>
         </table>
       </div>
+      <audio id="cloud-preview-audio" preload="none" hidden></audio>
 
-      <div class="voice-pager" id="cloud-voice-pager">
-        <button type="button" class="ghost" id="cloud-first-btn">首页</button>
-        <button type="button" class="ghost" id="cloud-prev-btn">上一页</button>
-        <span class="muted" id="cloud-page-info">第 1 页</span>
-        <button type="button" class="ghost" id="cloud-next-btn">下一页</button>
+      <div class="voice-pager split" id="cloud-voice-pager">
+        <div class="voice-pager-left">
+          <button type="button" class="ghost" id="cloud-refresh-btn">刷新音色</button>
+          <button type="button" class="danger" id="cloud-delete-link" data-url="https://breezeblue.ai/zh/app/voice-library?scope=my-voices">去删除音色</button>
+        </div>
+        <div class="voice-pager-nav">
+          <button type="button" class="ghost" id="cloud-first-btn">首页</button>
+          <button type="button" class="ghost" id="cloud-prev-btn">上一页</button>
+          <span class="muted" id="cloud-page-info">第 1 页</span>
+          <button type="button" class="ghost" id="cloud-next-btn">下一页</button>
+        </div>
       </div>
 
-      <p class="mini-note">云端音色不在插件里克隆或删除；需要新音色请去 Breeze Blue 控制台创建。</p>
+      <div class="divider"></div>
+
+      <h3 class="sub-head">克隆新音色</h3>
+      <p class="tip">
+        给一段 3~20 秒的干净人声（<strong>只支持 WAV，≤5 MB</strong>），官方会自动识别内容；先生成预览，满意后再保存。
+      </p>
+      <div class="row">
+        <label class="field">
+          <span>参考音频（WAV，≤5 MB）</span>
+          <input type="file" id="cloud-clone-file" accept=".wav,audio/wav" />
+        </label>
+        <label class="field">
+          <span>音色名称</span>
+          <input type="text" id="cloud-clone-name" maxlength="80" placeholder="例如：fish-voice" />
+        </label>
+      </div>
+      <p class="mini-note">
+        支持克隆中 / 英 / 日 / 韩，需提供对应语言的参考音频。
+      </p>
+      <div class="clone-action-row">
+        <p class="mini-note clone-status" id="cloud-clone-status"></p>
+        <div class="clone-buttons">
+          <button type="button" class="ghost" id="cloud-clone-source-btn">听一下原音频</button>
+          <button type="button" class="primary" id="cloud-clone-preview-btn">生成预览</button>
+          <button type="button" class="primary" id="cloud-clone-save-btn" disabled>保存音色</button>
+        </div>
+      </div>
+      <div class="audio-player-slot" id="cloud-clone-result">
+        <audio id="cloud-clone-audio" controls hidden></audio>
+      </div>
+      <p class="mini-note">
+        只有点「保存音色」才会真正创建音色。
+      </p>
     </article>
 
     <!-- ===================== 试听（共用） ===================== -->
-    <article class="card" id="preview-card">
+    <article class="card" id="preview-card" hidden>
       <div class="card-head">
         <h2>试听</h2>
         <span class="muted" id="preview-hint">与插件共用语气、语速、音调、音量</span>
@@ -221,11 +259,11 @@
         <textarea id="preview-text">海面上的月光很亮，我想和你说一声晚安啦。</textarea>
       </label>
       <label class="field">
-        <span>自定义语气指令（留空则使用下面的风格预设）</span>
+        <span id="preview-instruction-label">自定义语气指令（留空则使用下面的风格预设）</span>
         <input type="text" id="preview-instruction" placeholder="例如：语速稍慢，语气温柔一点" />
       </label>
       <div class="row">
-        <label class="field">
+        <label class="field" id="preview-style-field">
           <span>风格预设</span>
           <select id="preview-style"></select>
         </label>
@@ -245,12 +283,12 @@
         </label>
         <button type="button" class="primary" id="preview-btn">合成试听</button>
       </div>
-      <div class="player" id="player" hidden>
-        <audio id="preview-audio" controls></audio>
-      </div>
       <p class="tip download-hint" id="download-hint">
         试听音频可下载：播放器右侧「⋮」→「下载」，默认存到本机「下载」文件夹。
       </p>
+      <div class="audio-player-slot" id="player">
+        <audio id="preview-audio" controls hidden></audio>
+      </div>
     </article>
   </main>
 

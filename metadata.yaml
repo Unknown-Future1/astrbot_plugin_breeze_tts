@@ -1,7 +1,7 @@
 name: astrbot_plugin_breeze_tts
 display_name: Breeze TTS 克隆语音
 desc: 使用本地部署的 Breeze TTS 2 模型克隆语音，无需 API Key;也可使用 Breeze Blue 官方云端 API，需 API Key。支持服务控制页一键起停本地模型、空闲自动停止、按需启动、触发概率、语速、音调等功能调节。
-version: "1.4.0"
+version: "1.4.1"
 author: 未知の未来
 repo: https://github.com/Unknown-Future1/astrbot_plugin_breeze_tts
 tags:

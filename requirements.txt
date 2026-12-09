@@ -5,6 +5,4 @@
 #
 # aiohttp  —— 调用 Breeze 的 HTTP 接口（AstrBot 自带）
 # pydantic —— FunctionTool 用到了 pydantic.dataclasses（AstrBot 自带）
-#
-# 如果哪天想自己加解码 mp3 的能力，再考虑 soundfile（约 2~3 MB，pip 装不占插件包体积）
 aiohttp

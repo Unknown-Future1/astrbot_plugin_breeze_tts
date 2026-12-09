@@ -32,7 +32,7 @@ from quart import jsonify, request
 
 from astrbot.api import logger
 
-MAX_UPLOAD = 10 * 1024 * 1024  # 10 MB：够放 60 秒 24k 单声道 WAV
+MAX_UPLOAD = 5 * 1024 * 1024  # 5 MB：与官方克隆预览限制保持一致
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -121,7 +121,7 @@ def register_web_apis(plugin) -> None:
 
     async def status():
         if is_cloud():
-            healthy = await plugin.client.health()
+            healthy = await plugin.client.health(timeout=3.0)
             payload = {
                 "backend": "cloud",
                 "service_running": False,
@@ -154,6 +154,8 @@ def register_web_apis(plugin) -> None:
             "style_preset": getattr(plugin, "style_preset", "normal"),
             "custom_instruction": getattr(plugin, "custom_instruction", ""),
         }
+        jobs = getattr(plugin, "synth_jobs", None)
+        payload["synth_jobs"] = jobs.recent(5) if jobs else []
         return jsonify(payload)
 
     # ------------------------------------------------------------- 启动/停止
@@ -186,7 +188,7 @@ def register_web_apis(plugin) -> None:
 
     async def restart():
         if is_cloud():
-            healthy = await plugin.client.health()
+            healthy = await plugin.client.health(timeout=3.0)
             return jsonify({
                 "ok": True,
                 "ready": False,
@@ -336,6 +338,7 @@ def register_web_apis(plugin) -> None:
                         "name": v.get("name", ""),
                         "origin": v.get("origin", ""),
                         "language": v.get("language", ""),
+                        "preview_url": v.get("preview_url", ""),
                         "seconds": 0,
                     }
                     for v in items if isinstance(v, dict)
@@ -387,7 +390,7 @@ def register_web_apis(plugin) -> None:
         if not raw:
             return jsonify({"ok": False, "message": "没有收到音频"}), 400
         if len(raw) > MAX_UPLOAD:
-            return jsonify({"ok": False, "message": "音频太大（上限 10 MB），剪短一点"}), 400
+            return jsonify({"ok": False, "message": "音频太大（上限 5 MB），剪短一点"}), 400
         if not _is_wav(raw):
             return jsonify({
                 "ok": False,
@@ -415,6 +418,69 @@ def register_web_apis(plugin) -> None:
             "ok": True,
             "voice": detail,
             "message": f"音色已保存：{name}（{detail.get('seconds', 0):.2f} 秒）",
+        })
+
+    async def cloud_clone_preview():
+        """官方参考录音克隆预览：生成临时音色，不保存。"""
+        if not is_cloud():
+            return jsonify({"ok": False, "message": "只有云端模式可以使用官方克隆预览"}), 400
+        body = await request.get_json(silent=True) or {}
+        name = str(body.get("name") or "").strip()
+        language_code = str(body.get("language_code") or "zh").strip().lower()
+        audio_b64 = str(body.get("audio_b64") or "")
+        remove_noise = bool(body.get("remove_noise", False))
+        if not name or len(name) > 80:
+            return jsonify({"ok": False, "message": "音色名称需要 1~80 个字符"}), 400
+        if len(language_code) != 2 or not language_code.isascii():
+            return jsonify({"ok": False, "message": "语言代码需要两位字母"}), 400
+        if audio_b64.startswith("data:"):
+            audio_b64 = audio_b64.split(",", 1)[-1]
+        try:
+            raw = base64.b64decode(audio_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return jsonify({"ok": False, "message": "音频数据读不出来，换一个 WAV 试试"}), 400
+        if not raw:
+            return jsonify({"ok": False, "message": "没有收到参考音频"}), 400
+        if len(raw) > 5 * 1024 * 1024:
+            return jsonify({"ok": False, "message": "官方克隆参考音频上限约 5 MB，请剪短"}), 400
+        if not _is_wav(raw):
+            return jsonify({"ok": False, "message": "官方克隆目前只接受 WAV"}), 400
+        try:
+            data = await plugin.client.create_clone_preview(
+                name=name,
+                language_code=language_code,
+                audio_bytes=raw,
+                remove_noise=remove_noise,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"{tag()} 官方克隆预览失败：{type(exc).__name__}: {exc}")
+            return jsonify({"ok": False, "message": f"官方克隆预览失败：{exc}"}), 502
+        return jsonify({"ok": True, **data})
+
+    async def cloud_clone_save():
+        """把试听满意的官方临时音色保存到账号。"""
+        if not is_cloud():
+            return jsonify({"ok": False, "message": "只有云端模式可以保存官方音色"}), 400
+        body = await request.get_json(silent=True) or {}
+        preview_id = str(body.get("preview_id") or "").strip()
+        name = str(body.get("name") or "").strip()
+        language_code = str(body.get("language_code") or "zh").strip().lower()
+        if not preview_id or not name:
+            return jsonify({"ok": False, "message": "预览 ID 或音色名称为空"}), 400
+        try:
+            voice_id = await plugin.client.save_voice_preview(
+                preview_id=preview_id,
+                name=name,
+                language_code=language_code,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"{tag()} 保存官方音色失败：{type(exc).__name__}: {exc}")
+            return jsonify({"ok": False, "message": f"保存官方音色失败：{exc}"}), 502
+        cloud_voice_state["cache"].clear()
+        return jsonify({
+            "ok": True,
+            "voice_id": voice_id,
+            "message": f"已保存到官方账号：{name}",
         })
 
     async def voice_delete():
@@ -516,6 +582,9 @@ def register_web_apis(plugin) -> None:
         allowed = {
             "https://breezeblue.ai/zh/voice-library",
             "https://breezeblue.ai/zh/app/voice-clone",
+            "https://breezeblue.ai/zh/app/developer/api-keys",
+            "https://breezeblue.ai/zh/app/voice-library",
+            "https://breezeblue.ai/zh/app/voice-library?scope=my-voices",
         }
         if url not in allowed:
             return jsonify({"ok": False, "message": "不支持的跳转地址"}), 400
@@ -554,5 +623,7 @@ def register_web_apis(plugin) -> None:
     add("voice", voice, ["POST"], "切换音色")
     add("voices", voices, ["GET"], "音色库明细")
     add("voice_add", voice_add, ["POST"], "克隆音色（WAV）")
+    add("cloud_clone_preview", cloud_clone_preview, ["POST"], "官方克隆预览")
+    add("cloud_clone_save", cloud_clone_save, ["POST"], "保存官方克隆音色")
     add("voice_delete", voice_delete, ["POST"], "移除音色")
     add("preview", preview, ["POST"], "试听合成")

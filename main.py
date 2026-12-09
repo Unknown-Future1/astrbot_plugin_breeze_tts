@@ -8,7 +8,7 @@ astrbot_plugin_breeze_tts —— 用本地 Breeze TTS 2 模型把文字回复转
   · LLM 工具 clone_tts
   · 自动语气指令（多调一次 LLM 分析情绪）
   · numpy 实现语速（WSOLA）与音调（变调不变速），不依赖外部程序
-  · /tts 手动点播 + 合成失败兜底提示
+  · /tts 手动点播 + 合成失败回退原文
   · 「服务控制」页：选模型目录、一键启动/停止本地 breeze-server
 """
 
@@ -37,6 +37,7 @@ from astrbot.core.star.filter.command import GreedyStr
 
 from .service.gpu_probe import GpuProbe
 from .service.launcher import IS_WINDOWS, ServiceManager
+from .service.tts_jobs import TtsJobRegistry
 from .tts_api.breeze_api import BreezeTTSClient
 from .tts_api.cloud_api import BreezeCloudClient
 from .utils import audio_ops
@@ -44,6 +45,33 @@ from .utils.secret_store import decrypt_secret, encrypt_secret, is_encrypted
 from .webapi import register_web_apis
 
 ZERO_WIDTH = "\u200b"
+VOICE_FAIL_TEXT = "语音没合成出来，稍后再试。"
+
+_DELIVERY_ACK_RE = re.compile(
+    r"^(?:（语音已发送）|\(语音已发送\)|语音已发送[，,。.！!？?\s]*)+"
+)
+_VOICE_TEXT_NOISE_RE = re.compile(r"[\s，,。.！!？?、；;：:\"'“”‘’（）()【】\[\]\u200b]")
+
+
+def _normalize_voice_text(text: str) -> str:
+    return _VOICE_TEXT_NOISE_RE.sub("", text or "")
+
+
+def _clean_voice_final(spoken: str, final: str) -> str:
+    """返回最终要发送的文字；返回空串表示这是重复/确认语，应抑制。"""
+    text = (final or "").replace(ZERO_WIDTH, "").strip()
+    text = _DELIVERY_ACK_RE.sub("", text).strip()
+    if not text:
+        return ""
+    if not spoken:
+        return text
+    if _normalize_voice_text(text) == _normalize_voice_text(spoken):
+        return ""
+    # 模型把朗读文本和新回答拼在一起时，去掉开头的朗读文本。
+    if text.startswith(spoken):
+        rest = text[len(spoken):].lstrip("，,。.！!？?、；;：: \n")
+        return rest
+    return text
 # 各量化版本拉起服务大约需要的显存（MB，依据官方文档 + 实测）
 QUANT_VRAM_MB = {
     "f16": 7000,
@@ -371,15 +399,6 @@ class BreezeTTSPlugin(Star):
         self.enable_llm_response = _as_bool(cfg.get("enable_llm_response", False), False)
 
         self.enable_tts_command = _as_bool(cfg.get("enable_tts_command", True), True)
-        fail_reply = cfg.get("fail_reply_texts")
-        if fail_reply is None:
-            fail_reply = cfg.get("fail_reply_text")
-        if isinstance(fail_reply, str):
-            self.fail_reply_texts = [fail_reply] if fail_reply.strip() else []
-        else:
-            self.fail_reply_texts = [
-                str(item).strip() for item in (fail_reply or []) if str(item).strip()
-            ]
 
         # ---- 本地服务（模型目录 / 起停控制）----
         self.model_dir = str(_local("model_dir", "") or "").strip()
@@ -418,6 +437,7 @@ class BreezeTTSPlugin(Star):
                 warmup=self.service_warmup,
             )
         self._inflight = 0
+        self.synth_jobs = TtsJobRegistry()
         self._last_use = 0.0
         self._prewarm_task = None
         self._idle_handle = None
@@ -698,6 +718,9 @@ class BreezeTTSPlugin(Star):
             self._prewarm_task.cancel()
         if self._auto_start_task is not None and not self._auto_start_task.done():
             self._auto_start_task.cancel()
+        close = getattr(self.client, "close", None)
+        if close is not None:
+            await close()
         if self.backend_name == "cloud":
             logger.info(f"{self._tag} 插件已停用/卸载（云端模式无本地进程）")
             return
@@ -717,11 +740,6 @@ class BreezeTTSPlugin(Star):
         # 注意：插件停用/重载时故意不结束本地服务，避免「改个配置服务就断了」。
         # 需要停服务请用「服务控制」页的按钮。
         logger.info(f"{self._tag} 插件已停用/卸载（本地服务保持运行，可在服务控制页手动停止）")
-
-    def fail_reply(self, default: str = "") -> str:
-        if self.fail_reply_texts:
-            return random.choice(self.fail_reply_texts)
-        return default
 
     def probability(self, percent: float) -> bool:
         p = max(0.0, min(100.0, float(percent)))
@@ -1098,33 +1116,50 @@ class BreezeTTSPlugin(Star):
         instruction_override 非空时优先使用（/tts 指令手写的语气），
         否则按「手写配置 > LLM 自动分析 > 静态预设」解析。
         """
-        # 惰性兜底 + 按需启动 + 登记合成（与空闲停止互斥）
-        if not await self.begin_synth():
-            return None
-
-        if not self.voice_id:
-            try:
-                detected = await self.client.detect_voice()
-                if detected:
-                    self.voice_id = detected
-                    logger.info(f"{self._tag} 自动识别到音色：{detected}")
-            except Exception:  # noqa: BLE001
-                pass
-
-        override = str(instruction_override or "").strip()
-        instruction = (
-            override if override else await self.resolve_instruction(event, text)
-        )
-        logger.debug(
-            f"{self._tag} 语气指令：{instruction or '（无）'} | 文本：{text[:30]}"
-        )
+        job = self.synth_jobs.start(self.backend_name, text)
+        began = False
+        wav = None
         try:
+            # 惰性兜底 + 按需启动 + 登记合成（与空闲停止互斥）
+            if not await self.begin_synth():
+                self.synth_jobs.failed(job, "service_unavailable")
+                return None
+            began = True
+            self.synth_jobs.running(job)
+            logger.debug(f"{self._tag} 合成任务 {job.job_id} 开始")
+
+            if not self.voice_id:
+                try:
+                    detected = await self.client.detect_voice()
+                    if detected:
+                        self.voice_id = detected
+                        logger.info(f"{self._tag} 自动识别到音色：{detected}")
+                except Exception:  # noqa: BLE001
+                    pass
+
+            override = str(instruction_override or "").strip()
+            instruction = (
+                override if override else await self.resolve_instruction(event, text)
+            )
+            logger.debug(
+                f"{self._tag} 语气指令：{instruction or '（无）'} | 文本：{text[:30]}"
+            )
             wav = await self.synth_wav(text, instruction, self.cfg_for(instruction))
+            if not wav:
+                self.synth_jobs.failed(job, "empty_audio")
+                return None
+            self.synth_jobs.done(job)
+            logger.debug(f"{self._tag} 合成任务 {job.job_id} 完成")
+            return self.client.to_base64(wav)
+        except asyncio.CancelledError:
+            self.synth_jobs.failed(job, "cancelled")
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.synth_jobs.failed(job, type(exc).__name__)
+            raise
         finally:
-            self.end_synth()
-        if not wav:
-            return None
-        return self.client.to_base64(wav)
+            if began:
+                self.end_synth()
 
     @filter.on_llm_request()
     async def cold_start_prewarm_hook(self, event, _req):
@@ -1197,10 +1232,11 @@ class BreezeTTSPlugin(Star):
                     ]
                     logger.debug(f"{self._tag} 已按工具文本统一发送「文字 + 语音」")
                 else:
-                    logger.warning(f"{self._tag} 工具文本配音失败，只发文字")
-                    result.chain = [Comp.Plain(tool_text)]
-                    if self.fail_reply_texts:
-                        result.chain.append(Comp.Plain(f"\n{self.fail_reply()}"))
+                    logger.warning(f"{self._tag} 工具文本配音失败，回退文字并提示")
+                    result.chain = [
+                        Comp.Plain(tool_text),
+                        Comp.Plain(f"\n{VOICE_FAIL_TEXT}"),
+                    ]
                 return
 
             # 只处理 LLM 产出（跳过指令返回等）
@@ -1242,15 +1278,9 @@ class BreezeTTSPlugin(Star):
             logger.debug(f"{self._tag} 开始合成：{text[:30]}")
             audio_b64 = await self.synthesize(event, text)
             if not audio_b64:
-                # 合成失败：文字照发，并按配置补一句提示（比如"嗓子哑了"）
-                logger.warning(f"{self._tag} 语音合成失败，本次只发文字")
-                if self.fail_reply_texts:
-                    try:
-                        res = event.get_result()
-                        if res is not None and res.chain:
-                            res.chain.append(Comp.Plain(f"\n{self.fail_reply()}"))
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug(f"{self._tag} 追加失败提示出错：{exc}")
+                # 合成失败：只发原文，不补任何兜底文案。
+                logger.warning(f"{self._tag} 语音合成失败，本次只发原文")
+                result.chain = [Comp.Plain(text)]
                 return
 
             record = Comp.Record.fromBase64(audio_b64)
@@ -1297,7 +1327,7 @@ class BreezeTTSPlugin(Star):
         audio_b64 = await self.synthesize(event, content, instruction_override=style)
         if not audio_b64:
             logger.warning(f"{self._tag} /tts 合成失败")
-            yield event.plain_result(self.fail_reply("（刚刚嗓子有点干,没说出话…稍后再试）"))
+            yield event.plain_result(VOICE_FAIL_TEXT)
             return
 
         yield event.chain_result([Comp.Record.fromBase64(audio_b64)])
@@ -1308,8 +1338,24 @@ class BreezeTTSPlugin(Star):
             return
         try:
             event.set_extra("breeze_voice_silence_mode", False)
-            resp.completion_text = ZERO_WIDTH
-            event.stop_event()
+            spoken = str(event.get_extra("breeze_tool_text") or "").strip()
+            cleaned = _clean_voice_final(spoken, resp.completion_text or "")
+            if not cleaned:
+                resp.completion_text = ZERO_WIDTH
+                event.stop_event()
+                return
+            # 不是重复朗读，也不是“语音已发送”确认语：
+            # 可能是 follow-up 的新回答，保留文字。
+            resp.completion_text = cleaned
+            chain = getattr(resp, "result_chain", None)
+            parts = getattr(chain, "chain", None) if chain is not None else None
+            if parts:
+                first_plain = True
+                for part in parts:
+                    if isinstance(part, Comp.Plain):
+                        part.text = cleaned if first_plain else ""
+                        first_plain = False
+            logger.debug(f"{self._tag} 检测到语音后的新内容，保留文字")
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"{self._tag} 文字抑制失败：{exc}")
 
@@ -1365,6 +1411,20 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
             logger.exception(f"{tag} 工具执行异常")
             return "语音合成失败"
 
+    async def _fallback_text(self, ev, text: str) -> str:
+        logger.warning(f"{self.plugin._tag} 工具语音合成失败，回退文字并提示")
+        try:
+            await ev.send(
+                ev.chain_result(
+                    [Comp.Plain(f"{text}\n\n{VOICE_FAIL_TEXT}")]
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(f"{self.plugin._tag} 工具失败后发送原文出错")
+            return "语音合成失败"
+        ev.set_extra("breeze_voice_silence_mode", True)
+        return "SUCCESS"
+
     async def _call(
         self, context: ContextWrapper[AstrAgentContext], **kwargs
     ) -> ToolExecResult:
@@ -1390,9 +1450,9 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
 
         ev = context.context.event
         cfg = self.plugin.cfg_for(instruction)
+        ev.set_extra("breeze_tool_text", text)
         if self.plugin.enable_llm_response:
             # 后台先合成，装饰钩子直接取用，只合成一次
-            ev.set_extra("breeze_tool_text", text)
             ev.set_extra("breeze_tool_instruction", instruction or "")
             ev.set_extra(
                 "breeze_tool_task",
@@ -1403,18 +1463,15 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
             return "SUCCESS"
 
         if not await self.plugin.begin_synth():
-            return self.plugin.fail_reply("语音合成失败")
+            return await self._fallback_text(ev, text)
         try:
             wav = await self.plugin.synth_wav(text, instruction, cfg)
         finally:
             self.plugin.end_synth()
         if not wav:
-            return self.plugin.fail_reply("语音合成失败")
+            return await self._fallback_text(ev, text)
 
         # chain_result() 是同步方法，实际发送交给 event.send()
         await ev.send(ev.chain_result([Comp.Record.fromBase64(self.plugin.client.to_base64(wav))]))
         ev.set_extra("breeze_voice_silence_mode", True)
         return "SUCCESS"
-
-
-

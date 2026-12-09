@@ -9,11 +9,27 @@ const state = {
   cloudHasMore: false,
   cloudPageTokens: {},
   cloudVoiceType: "personal",
+  cloudVoiceName: "",
+  cloneVoicesPayload: null,
+  cloneVoicesAt: 0,
+  cloneLoading: false,
+  entryTimer: null,
+  lastBlurAt: 0,
+  cloneOpenedAt: 0,
+  initialized: false,
+  clonePendingEntry: false,
+  officialBuffer: [],
+  officialNextToken: "",
+  officialHasMore: false,
+  officialPage: 1,
+  officialLoading: false,
+  officialAt: 0,
+  officialQuery: "",
+  officialError: false,
   localPage: 1,
   localPageSize: 5,
   timer: null,
   voicesTimer: null,
-  personalVoicesTimer: null,
   voicesLoading: false,
   voicesCooldownUntil: 0,
   voicesAt: 0,
@@ -108,7 +124,7 @@ function renderVoices(payload) {
     name.textContent = v.id;
     nameCell.appendChild(name);
     if (v.id === current) nameCell.appendChild(badge("使用中", "ok"));
-    nameCell.appendChild(v.saved ? badge("已保存") : badge("仅内存", "warn"));
+    if (!v.saved) nameCell.appendChild(badge("仅内存", "warn"));
 
     const secCell = document.createElement("td");
     secCell.textContent = v.seconds ? `${v.seconds.toFixed(2)} s` : "—";
@@ -193,7 +209,40 @@ function fillVoiceOptions(select, list, current, currentName) {
   else if (list.some((v) => v.id === current)) select.value = current;
 }
 
+function stopCloudPreview() {
+  const audio = $("cloud-preview-audio");
+  if (!audio) return;
+  audio.pause();
+  audio.currentTime = 0;
+  audio.dataset.url = "";
+  document.querySelectorAll("[data-cloud-preview]").forEach((btn) => {
+    btn.textContent = "试听";
+    btn.classList.remove("playing");
+  });
+}
+
+function playCloudPreview(url, button) {
+  const audio = $("cloud-preview-audio");
+  if (!audio || !url) return;
+  if (audio.dataset.url === url && !audio.paused) {
+    stopCloudPreview();
+    return;
+  }
+  stopCloudPreview();
+  audio.dataset.url = url;
+  audio.src = url;
+  button.textContent = "加载中…";
+  audio.play().then(() => {
+    button.textContent = "停止";
+    button.classList.add("playing");
+  }).catch((err) => {
+    stopCloudPreview();
+    toast(`试听失败：${err.message || err}`);
+  });
+}
+
 function renderCloudVoices(payload) {
+  stopCloudPreview();
   const list = (payload && payload.voices) || [];
   const current = (payload && payload.current) || "";
   state.cloudVoices = list;
@@ -217,7 +266,9 @@ function renderCloudVoices(payload) {
     td.className = "muted";
     td.textContent = state.cloudVoiceType === "personal"
       ? "还没有自己克隆的音色。点「去克隆音色」，保存后回到这里刷新。"
-      : "这一页没有官方音色";
+      : (state.officialError
+        ? "官方音色加载失败，请点「刷新音色」重试"
+        : "这一页没有官方音色");
     tr.appendChild(td);
     tbody.appendChild(tr);
   }
@@ -229,7 +280,7 @@ function renderCloudVoices(payload) {
     const strong = document.createElement("strong");
     strong.textContent = v.name || v.id;
     nameCell.appendChild(strong);
-    if (v.id === current) nameCell.appendChild(badge("当前", "ok"));
+    if (v.id === current) nameCell.appendChild(badge("使用中", "ok"));
     const idCell = document.createElement("td");
     idCell.className = "voice-id";
     idCell.textContent = v.id;
@@ -239,6 +290,15 @@ function renderCloudVoices(payload) {
     source.textContent = v.origin || "云端";
     sourceCell.appendChild(source);
     const actCell = document.createElement("td");
+    actCell.className = "voice-actions";
+    if (v.preview_url) {
+      const preview = document.createElement("button");
+      preview.type = "button";
+      preview.className = "ghost tiny";
+      preview.dataset.cloudPreview = v.preview_url;
+      preview.textContent = "试听";
+      actCell.appendChild(preview);
+    }
     const use = document.createElement("button");
     use.type = "button";
     use.className = "ghost";
@@ -250,9 +310,16 @@ function renderCloudVoices(payload) {
     tbody.appendChild(tr);
   });
 
-  const currentName = (state.status && state.status.voice_name) || "";
+  const currentItem = list.find((v) => v.id === current);
+  if (currentItem && currentItem.name) state.cloudVoiceName = currentItem.name;
+  const currentName = state.cloudVoiceName || (state.status && state.status.voice_name) || "";
   fillVoiceOptions($("cloud-voice-select"), list, current, currentName);
   fillVoiceOptions($("preview-voice"), list, current, currentName);
+  if (state.cloudVoiceType === "personal") {
+    state.cloneVoicesPayload = payload;
+    state.cloneVoicesAt = Date.now();
+    setCloneStatus("克隆音色已更新");
+  }
   const info = $("cloud-page-info");
   if (info) info.textContent = `第 ${state.cloudPage} 页`;
   const prev = $("cloud-prev-btn");
@@ -261,6 +328,219 @@ function renderCloudVoices(payload) {
   if (first) first.disabled = state.busy || state.cloudPage <= 1;
   if (prev) prev.disabled = state.busy || state.cloudPage <= 1;
   if (next) next.disabled = state.busy || !state.cloudHasMore;
+}
+
+function setCloneStatus(text) {
+  const node = $("cloud-voice-status");
+  if (!node) return;
+  node.textContent = text || "音色列表需要从 Breeze Blue 云端查询，可能需要 5~30 秒，请稍候。";
+}
+
+function formatUpdateTime(ts) {
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diff < 10) return "刚刚更新";
+  if (diff < 60) return `${diff} 秒前更新`;
+  return `${Math.floor(diff / 60)} 分钟前更新`;
+}
+
+async function fetchCloneVoices(force = false) {
+  if (state.cloneLoading) return;
+  if (!state.status || state.status.backend !== "cloud" || !state.status.healthy) {
+    state.clonePendingEntry = Boolean(
+      state.status && state.status.backend === "cloud"
+    );
+    return;
+  }
+  state.cloneLoading = true;
+  state.clonePendingEntry = false;
+  setCloneStatus("正在查询克隆音色…");
+  try {
+    const payload = await apiGet("voices", {
+      page: 1,
+      page_size: state.cloudPageSize,
+      search: "",
+      voice_type: "personal",
+      refresh: force ? "1" : "0",
+    });
+    if (!payload || payload.error) {
+      const reason = (payload && payload.message) || "克隆音色查询失败";
+      setCloneStatus(
+        state.cloneVoicesPayload
+          ? `${reason}（上次更新：${formatUpdateTime(state.cloneVoicesAt)}）`
+          : reason
+      );
+      return;
+    }
+    state.cloneVoicesPayload = payload;
+    state.cloneVoicesAt = Date.now();
+    if (state.cloudVoiceType === "personal") {
+      renderCloudVoices(payload);
+    } else {
+      setCloneStatus(`克隆音色已更新 · ${formatUpdateTime(state.cloneVoicesAt)}`);
+    }
+  } catch (err) {
+    setCloneStatus(
+      state.cloneVoicesPayload
+        ? `查询失败，显示上次结果（${formatUpdateTime(state.cloneVoicesAt)}）`
+        : "克隆音色查询失败，请手动刷新"
+    );
+  } finally {
+    state.cloneLoading = false;
+  }
+}
+
+function officialPageSlice(page) {
+  const start = (Math.max(1, page) - 1) * state.cloudPageSize;
+  return state.officialBuffer.slice(start, start + state.cloudPageSize);
+}
+
+function renderOfficialPage(page) {
+  const target = Math.max(1, page);
+  const start = (target - 1) * state.cloudPageSize;
+  const slice = officialPageSlice(target);
+  const hasMore = start + slice.length < state.officialBuffer.length || state.officialHasMore;
+  state.officialPage = target;
+  renderCloudVoices({
+    voices: slice,
+    current: (state.status?.config?.voice_id) || "",
+    page: target,
+    has_more: hasMore,
+    next_page_token: "",
+  });
+  state.officialPage = target;
+  state.cloudHasMore = hasMore;
+  if (!slice.length && !state.officialHasMore) {
+    setCloneStatus("这一页没有官方音色");
+  } else {
+    setCloneStatus(
+      `官方音色已加载 ${state.officialBuffer.length} 条 · 第 ${target} 页`
+    );
+  }
+}
+
+async function fetchOfficialChunk(reset = false) {
+  if (state.officialLoading) return false;
+  if (!state.status || state.status.backend !== "cloud" || !state.status.healthy) {
+    setCloneStatus("云端 API 暂不可达，稍后再试");
+    return false;
+  }
+  if (reset) {
+    state.officialBuffer = [];
+    state.officialNextToken = "";
+    state.officialHasMore = true;
+    state.officialPage = 1;
+    state.officialQuery = ($("cloud-voice-search")?.value || "").trim();
+    state.officialError = false;
+  }
+  if (!state.officialHasMore) return false;
+  const query = ($("cloud-voice-search")?.value || "").trim();
+  if (!reset && query !== state.officialQuery) {
+    return fetchOfficialChunk(true);
+  }
+  state.officialLoading = true;
+  setCloneStatus("正在查询官方音色（首批 50 条）…");
+  try {
+    const params = {
+      page: 1,
+      page_size: 50,
+      search: state.officialQuery,
+      voice_type: "default",
+      refresh: reset ? "1" : "0",
+    };
+    if (!reset && state.officialNextToken) {
+      params.next_page_token = state.officialNextToken;
+    }
+    let payload = await apiGet("voices", params);
+    if ((!payload || payload.error) && reset) {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      payload = await apiGet("voices", params);
+    }
+    if (!payload || payload.error) {
+      state.officialError = true;
+      const reason = (payload && payload.message) || "官方音色查询失败";
+      if (!state.officialBuffer.length) {
+        state.officialPage = 1;
+        state.cloudHasMore = false;
+        renderCloudVoices({
+          voices: [],
+          current: (state.status?.config?.voice_id) || "",
+          page: 1,
+          has_more: false,
+          next_page_token: "",
+        });
+      }
+      setCloneStatus(reason);
+      return false;
+    }
+    const incoming = Array.isArray(payload.voices) ? payload.voices : [];
+    const seen = new Set(state.officialBuffer.map((v) => v.id));
+    for (const item of incoming) {
+      if (item && item.id && !seen.has(item.id)) {
+        seen.add(item.id);
+        state.officialBuffer.push(item);
+      }
+    }
+    state.officialNextToken = payload.next_page_token || "";
+    state.officialHasMore = Boolean(payload.has_more);
+    state.officialAt = Date.now();
+    state.officialError = false;
+    renderOfficialPage(reset ? 1 : state.officialPage);
+    return true;
+  } catch (err) {
+    state.officialError = true;
+    if (!state.officialBuffer.length) {
+      state.officialPage = 1;
+      state.cloudHasMore = false;
+      renderCloudVoices({
+        voices: [],
+        current: (state.status?.config?.voice_id) || "",
+        page: 1,
+        has_more: false,
+        next_page_token: "",
+      });
+    }
+    setCloneStatus("官方音色查询失败，请点「刷新音色」重试");
+    return false;
+  } finally {
+    state.officialLoading = false;
+  }
+}
+
+async function loadOfficialVoices(force = false) {
+  const query = ($("cloud-voice-search")?.value || "").trim();
+  if (!force && state.officialBuffer.length && query === state.officialQuery) {
+    renderOfficialPage(state.officialPage || 1);
+    return;
+  }
+  state.officialQuery = query;
+  await fetchOfficialChunk(true);
+}
+
+async function goOfficialPage(page) {
+  const target = Math.max(1, page);
+  const start = (target - 1) * state.cloudPageSize;
+  if (start >= state.officialBuffer.length && state.officialHasMore) {
+    await fetchOfficialChunk(false);
+  }
+  if (start < state.officialBuffer.length) {
+    renderOfficialPage(target);
+  } else {
+    setCloneStatus("没有更多官方音色了");
+  }
+}
+
+function schedulePageEnter() {
+  if (!state.initialized) return;
+  clearTimeout(state.entryTimer);
+  state.entryTimer = setTimeout(async () => {
+    state.cloneOpenedAt = 0;
+    await refresh();
+    if (!state.status) return;
+    if (state.status.backend !== "cloud") {
+      await loadVoices(true);
+    }
+  }, 300);
 }
 
 async function loadVoices(force, page, refresh) {
@@ -282,11 +562,24 @@ async function loadVoices(force, page, refresh) {
       next_page_token: token,
       refresh: refresh ? "1" : "0",
     } : {});
-    if (cloud) renderCloudVoices(payload);
-    else renderVoices(payload);
+    if (cloud) {
+      if (payload && payload.error && state.cloudVoiceType === "personal" && state.cloneVoicesPayload) {
+        setCloneStatus(
+          `${payload.message || "查询失败"}（上次更新：${formatUpdateTime(state.cloneVoicesAt)}）`
+        );
+        return;
+      }
+      renderCloudVoices(payload);
+    } else {
+      renderVoices(payload);
+    }
   } catch (err) {
     state.voicesCooldownUntil = Date.now() + 10000;
     if (cloud) {
+      if (state.cloudVoiceType === "personal" && state.cloneVoicesPayload) {
+        setCloneStatus(`查询失败，显示上次结果（${formatUpdateTime(state.cloneVoicesAt)}）`);
+        return;
+      }
       renderCloudVoices({ voices: [], current: "", page: state.cloudPage });
     } else {
       renderVoices({ voices: [], current: "" });
@@ -314,7 +607,7 @@ async function cloneVoice() {
 
   if (!file) return toast("先选一段 WAV 音频");
   if (!/\.wav$/i.test(file.name)) return toast("目前只支持 WAV，先转成 wav 再传");
-  if (file.size > 10 * 1024 * 1024) return toast("音频太大了（上限 10 MB）");
+  if (file.size > 5 * 1024 * 1024) return toast("音频太大了（上限 5 MB）");
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) return toast("名称只能用英文、数字、- 和 _");
   if (!refText) return toast("要填这段音频里说的每一个字");
 
@@ -341,6 +634,165 @@ async function cloneVoice() {
     setBusy(false);
     await refresh();
     await loadVoices(true, undefined, true);
+  }
+}
+
+let cloudClonePreview = null;
+
+function setCloudCloneStatus(text) {
+  const node = $("cloud-clone-status");
+  if (node) node.textContent = text || "";
+}
+
+function resetCloudClonePlayer() {
+  const audio = $("cloud-clone-audio");
+  if (audio) {
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.hidden = true;
+    audio.load();
+  }
+}
+
+function showCloudClonePlayer(audioB64) {
+  const audio = $("cloud-clone-audio");
+  if (!audio) return;
+  audio.src = `data:audio/wav;base64,${audioB64}`;
+  audio.hidden = false;
+}
+
+function previewCloudCloneSource() {
+  const fileInput = $("cloud-clone-file");
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) return toast("先选一段 WAV 音频");
+  const audio = new Audio(URL.createObjectURL(file));
+  audio.play().catch(() => toast("这个音频无法播放"));
+  audio.addEventListener("ended", () => URL.revokeObjectURL(audio.src));
+}
+
+async function generateCloudClonePreview() {
+  const fileInput = $("cloud-clone-file");
+  const file = fileInput.files && fileInput.files[0];
+  const name = $("cloud-clone-name").value.trim();
+  const languageCode = "zh";
+  if (!file) return toast("先选一段 WAV 音频");
+  if (!/\.wav$/i.test(file.name)) return toast("目前只支持 WAV，先转成 wav 再传");
+  if (file.size > 5 * 1024 * 1024) return toast("官方克隆参考音频上限约 5 MB");
+  if (!name) return toast("先填音色名称");
+
+  const btn = $("cloud-clone-preview-btn");
+  btn.disabled = true;
+  btn.textContent = "生成中…";
+  $("cloud-clone-save-btn").disabled = true;
+  $("cloud-clone-save-btn").textContent = "保存音色";
+  setCloudCloneStatus("正在请求官方生成临时音色，可能需要几十秒…");
+  resetCloudClonePlayer();
+  cloudClonePreview = null;
+  try {
+    const audioB64 = await fileToBase64(file);
+    const res = await apiPost("cloud_clone_preview", {
+      name,
+      language_code: languageCode,
+      audio_b64: audioB64,
+    });
+    if (!res.ok) {
+      setCloudCloneStatus(res.message || "官方克隆预览失败");
+      return;
+    }
+    cloudClonePreview = res;
+    if (res.requires_verification) {
+      setCloudCloneStatus(
+        "预览已生成，但官方要求先完成验证；请点下方「去官方页面看看」完成验证后再保存。"
+      );
+      return;
+    }
+    if (!res.audio_b64) {
+      setCloudCloneStatus(
+        "预览已生成，但试听音频暂时不可用；可以点「保存音色」直接保存。"
+      );
+      $("cloud-clone-save-btn").disabled = false;
+      $("cloud-clone-save-btn").textContent = "保存音色";
+      return;
+    }
+    showCloudClonePlayer(res.audio_b64);
+    $("cloud-clone-save-btn").disabled = false;
+    $("cloud-clone-save-btn").textContent = "保存音色";
+    setCloudCloneStatus("预览已生成，试听满意后点「保存音色」。");
+  } catch (err) {
+    setCloudCloneStatus(`生成失败：${err.message || err}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "生成预览";
+  }
+}
+
+async function saveCloudClonePreview() {
+  if (!cloudClonePreview || !cloudClonePreview.preview_id) {
+    return toast("先生成预览");
+  }
+  const preview = cloudClonePreview;
+  const name = $("cloud-clone-name").value.trim();
+  const languageCode = "zh";
+  if (!name) return toast("先填音色名称");
+  const btn = $("cloud-clone-save-btn");
+
+  // 第二步：已保存过，再点一次设为当前音色。
+  if (preview.saved_voice_id) {
+    btn.disabled = true;
+    btn.textContent = "切换中…";
+    try {
+      const res = await apiPost("voice", { voice_id: preview.saved_voice_id });
+      if (!res.ok) {
+        setCloudCloneStatus(res.message || "设为当前音色失败");
+        return;
+      }
+      setCloudCloneStatus(res.message || "已设为当前音色");
+      cloudClonePreview = null;
+      resetCloudClonePlayer();
+      $("cloud-clone-file").value = "";
+      $("cloud-clone-name").value = "";
+      state.cloudVoiceType = "personal";
+      document.querySelectorAll("[data-cloud-type]").forEach((tab) => {
+        tab.classList.toggle("on", tab.dataset.cloudType === "personal");
+      });
+      await fetchCloneVoices(true);
+    } catch (err) {
+      setCloudCloneStatus(`切换失败：${err.message || err}`);
+    } finally {
+      btn.disabled = !cloudClonePreview;
+      btn.textContent = "设为当前音色";
+    }
+    return;
+  }
+
+  // 第一步：只保存到官方账号，不自动切换。
+  btn.disabled = true;
+  btn.textContent = "保存中…";
+  setCloudCloneStatus("正在保存到官方账号…");
+  try {
+    const res = await apiPost("cloud_clone_save", {
+      preview_id: preview.preview_id,
+      name,
+      language_code: languageCode,
+    });
+    if (!res.ok) {
+      setCloudCloneStatus(res.message || "保存失败");
+      return;
+    }
+    preview.saved_voice_id = res.voice_id;
+    btn.textContent = "设为当前音色";
+    btn.disabled = false;
+    await fetchCloneVoices(true);
+    setCloudCloneStatus(
+      `已保存到账号：${name}。音色列表已更新；确认后点「设为当前音色」。`
+    );
+  } catch (err) {
+    setCloudCloneStatus(`保存失败：${err.message || err}`);
+  } finally {
+    if (!preview.saved_voice_id) {
+      btn.disabled = !cloudClonePreview;
+      btn.textContent = "保存音色";
+    }
   }
 }
 
@@ -382,9 +834,8 @@ async function preview() {
       toast(res.message || "合成失败");
       return;
     }
-    const player = $("player");
     const audio = $("preview-audio");
-    player.hidden = false;
+    audio.hidden = false;
     $("download-hint").classList.add("show");
     audio.src = `data:audio/wav;base64,${res.audio_b64}`;
     audio.play().catch(() => {});
@@ -400,9 +851,8 @@ function previewLocalFile() {
   const fileInput = $("clone-file");
   const file = fileInput.files && fileInput.files[0];
   if (!file) return toast("先选一段音频");
-  const player = $("player");
   const audio = $("preview-audio");
-  player.hidden = false;
+  audio.hidden = false;
   $("download-hint").classList.add("show");
   audio.src = URL.createObjectURL(file);
   audio.play().catch(() => {});
@@ -411,11 +861,6 @@ function previewLocalFile() {
 /* ------------------------------------------------------------------ 渲染 */
 
 function applyCloudVoiceTab() {
-  const personal = state.cloudVoiceType === "personal";
-  const heading = $("cloud-voices-heading");
-  const subtitle = $("cloud-voices-subtitle");
-  if (heading) heading.textContent = personal ? "我的克隆音色" : "官方音色库";
-  if (subtitle) subtitle.textContent = personal ? "我保存的克隆音色 · 只读" : "官方音色 · 只读";
   document.querySelectorAll("[data-cloud-type]").forEach((btn) => {
     btn.classList.toggle("on", btn.dataset.cloudType === state.cloudVoiceType);
   });
@@ -435,10 +880,14 @@ function renderCloudStatus(st) {
   $("cloud-api").textContent = st.api || "—";
   $("cloud-key-state").textContent = st.api_key_configured ? "API Key · 已配置" : "API Key · 未配置";
   const current = (st.config && st.config.voice_id) || "";
-  $("cloud-current-voice").textContent = st.voice_name || current || "未配置";
+  if (st.voice_name) state.cloudVoiceName = st.voice_name;
+  $("cloud-current-voice").textContent = st.voice_name || state.cloudVoiceName || current || "未配置";
   $("preview-hint").textContent = st.healthy
     ? "云端合成 · 与插件共用语气、语速、音调、音量"
     : "云端 API 暂不可达，试听可能失败";
+  $("preview-style-field").hidden = true;
+  $("preview-instruction-label").textContent =
+    "自定义语气指令（留空则由插件自动分析）";
   $("cloud-voice-select").disabled = state.busy || !st.healthy;
   $("cloud-test-btn").disabled = state.busy;
   $("cloud-refresh-btn").disabled = state.busy;
@@ -471,7 +920,10 @@ function renderCloudStatus(st) {
   else if (!st.healthy) banner("云端 API 暂不可达，请检查密钥、地址或网络。");
   else banner("");
 
-  if (st.healthy && state.wasHealthy !== true) loadVoices(true);
+  if (st.healthy && state.initialized && state.clonePendingEntry) {
+    state.clonePendingEntry = false;
+    fetchCloneVoices(true);
+  }
   state.wasHealthy = Boolean(st.healthy);
 }
 
@@ -488,7 +940,7 @@ function renderStatus(st) {
   $("cloud-service-card").hidden = !cloud;
   $("local-studio-card").hidden = cloud || !st.healthy;
   $("cloud-voices-card").hidden = !cloud;
-  $("preview-card").hidden = false;
+  $("preview-card").hidden = cloud ? false : !st.healthy;
 
   if (cloud) {
     renderCloudStatus(st);
@@ -576,9 +1028,14 @@ function renderStatus(st) {
   }
 
   // 工作台只在服务在线时显示
+  $("cloud-service-card").hidden = true;
+  $("cloud-voices-card").hidden = true;
   $("local-studio-card").hidden = !st.healthy;
 
   // 风格预设下拉：选项来自后端，首次加载时套用插件当前设置
+  $("preview-style-field").hidden = false;
+  $("preview-instruction-label").textContent =
+    "自定义语气指令（留空则使用下面的风格预设）";
   const styleSelect = $("preview-style");
   const presets = st.presets || [];
   if (styleSelect.options.length !== presets.length) {
@@ -707,6 +1164,9 @@ $("voice-body").addEventListener("click", (e) => {
 
 $("clone-btn").addEventListener("click", cloneVoice);
 $("clone-preview-btn").addEventListener("click", previewLocalFile);
+$("cloud-clone-preview-btn").addEventListener("click", generateCloudClonePreview);
+$("cloud-clone-source-btn").addEventListener("click", previewCloudCloneSource);
+$("cloud-clone-save-btn").addEventListener("click", saveCloudClonePreview);
 $("preview-btn").addEventListener("click", preview);
 
 $("local-first-btn").addEventListener("click", () => {
@@ -731,8 +1191,13 @@ async function setVoice(id) {
   if (!id) return;
   try {
     const res = await apiPost("voice", { voice_id: id });
+    if (res.voice_name) state.cloudVoiceName = res.voice_name;
     toast(res.message || (res.ok ? "音色已切换" : "切换失败"));
-    await loadVoices(true, undefined, true);
+    if (state.cloudVoiceType === "official") {
+      renderOfficialPage(state.officialPage || 1);
+    } else {
+      await loadVoices(true, undefined, true);
+    }
     await refresh();
   } catch (err) {
     toast(`出错了：${err.message || err}`);
@@ -742,13 +1207,28 @@ async function setVoice(id) {
 
 $("cloud-voice-select").addEventListener("change", (e) => setVoice(e.target.value));
 $("cloud-voice-body").addEventListener("click", (e) => {
+  const preview = e.target.closest("[data-cloud-preview]");
+  if (preview) {
+    playCloudPreview(preview.dataset.cloudPreview, preview);
+    return;
+  }
   const btn = e.target.closest("[data-cloud-use]");
   if (btn) setVoice(btn.dataset.cloudUse);
 });
+
+const cloudPreviewAudio = $("cloud-preview-audio");
+if (cloudPreviewAudio) {
+  cloudPreviewAudio.addEventListener("ended", stopCloudPreview);
+  cloudPreviewAudio.addEventListener("error", () => {
+    stopCloudPreview();
+    toast("这段试听音频无法播放");
+  });
+}
 $("cloud-voice-search").addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     state.cloudPageTokens = {};
-    loadVoices(true, 1, true);
+    if (state.cloudVoiceType === "official") loadOfficialVoices(true);
+    else loadVoices(true, 1, true);
   }
 });
 document.querySelectorAll("[data-cloud-type]").forEach((btn) => {
@@ -759,34 +1239,59 @@ document.querySelectorAll("[data-cloud-type]").forEach((btn) => {
     state.cloudPage = 1;
     state.cloudPageTokens = {};
     applyCloudVoiceTab();
-    loadVoices(true, 1, true);
+    if (next === "personal") {
+      if (state.cloneVoicesPayload) {
+        renderCloudVoices(state.cloneVoicesPayload);
+      } else {
+        setCloneStatus("暂无克隆音色缓存，请点「刷新音色」");
+      }
+    } else {
+      loadOfficialVoices(false);
+    }
   });
 });
 $("cloud-voice-search-btn").addEventListener("click", () => {
   state.cloudPageTokens = {};
-  loadVoices(true, 1, true);
+  if (state.cloudVoiceType === "official") loadOfficialVoices(true);
+  else loadVoices(true, 1, true);
 });
-$("cloud-refresh-btn").addEventListener("click", () => loadVoices(true, state.cloudPage, true));
-$("cloud-first-btn").addEventListener("click", () => loadVoices(true, 1, true));
+$("cloud-refresh-btn").addEventListener("click", () => {
+  if (state.cloudVoiceType === "official") loadOfficialVoices(true);
+  else loadVoices(true, state.cloudPage, true);
+});
+$("cloud-first-btn").addEventListener("click", () => {
+  if (state.cloudVoiceType === "official") goOfficialPage(1);
+  else loadVoices(true, 1, true);
+});
 $("cloud-prev-btn").addEventListener("click", () => {
-  if (state.cloudPage > 1) loadVoices(true, state.cloudPage - 1, true);
+  if (state.cloudPage > 1) {
+    if (state.cloudVoiceType === "official") goOfficialPage(state.cloudPage - 1);
+    else loadVoices(true, state.cloudPage - 1, true);
+  }
 });
 $("cloud-next-btn").addEventListener("click", () => {
-  if (state.cloudHasMore) loadVoices(true, state.cloudPage + 1, true);
+  if (!state.cloudHasMore) return;
+  if (state.cloudVoiceType === "official") goOfficialPage(state.cloudPage + 1);
+  else loadVoices(true, state.cloudPage + 1, true);
 });
 $("cloud-test-btn").addEventListener("click", async () => {
   await refresh();
   toast(state.status?.healthy ? "云端 API 连接正常" : "云端 API 连接失败，请检查设置");
 });
-for (const id of ["cloud-library-link", "cloud-clone-link"]) {
-  $(id).addEventListener("click", async () => {
-    const url = $(id).dataset.url;
+for (const id of ["cloud-clone-link", "cloud-api-key-link", "cloud-delete-link"]) {
+  const link = $(id);
+  if (!link) continue;
+  link.addEventListener("click", async () => {
+    const url = link.dataset.url;
     if (!url) return;
     try {
       const res = await apiPost("open_external", { url });
+      if (id === "cloud-clone-link") state.cloneOpenedAt = Date.now();
       toast(id === "cloud-clone-link"
-        ? "已打开克隆页；保存后回到本页，切到「我的克隆音色」并刷新"
-        : (res.message || "已在浏览器打开"));
+        ? "已打开官方页面；保存后回到本页刷新音色"
+        : id === "cloud-delete-link"
+          ? "已打开官方音色管理页面，可在那里删除音色"
+          : (res.message || "已在浏览器打开 API Key 页面"));
     } catch (err) {
       toast(`打开失败：${err.message || err}`);
     }
@@ -807,16 +1312,37 @@ $("native-link").addEventListener("click", async (e) => {
   }
 });
 
-document.addEventListener("visibilitychange", async () => {
-  if (!document.hidden) {
-    await refresh();
-    await loadVoices(true);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) schedulePageEnter();
+});
+
+window.addEventListener("blur", () => {
+  state.lastBlurAt = Date.now();
+});
+
+window.addEventListener("focus", () => {
+  if (state.cloneOpenedAt || !state.lastBlurAt || Date.now() - state.lastBlurAt > 1000) {
+    schedulePageEnter();
   }
 });
 
+window.addEventListener("pageshow", () => schedulePageEnter());
+
 (async () => {
-  await refresh();
-  await loadVoices(true);
+  try {
+    await refresh();
+    if (!state.status) return;
+    if (state.status.backend === "cloud") {
+      await fetchCloneVoices(false);
+      if (state.cloudVoiceType === "official" && !state.officialBuffer.length) {
+        await loadOfficialVoices(false);
+      }
+    } else {
+      await loadVoices(true);
+    }
+  } finally {
+    state.initialized = true;
+  }
 })();
 state.timer = setInterval(() => {
   if (!document.hidden) refresh();
@@ -827,12 +1353,3 @@ state.voicesTimer = setInterval(() => {
   if (state.status.backend === "cloud") return;
   loadVoices(true, state.localPage);
 }, 3000);
-state.personalVoicesTimer = setInterval(() => {
-  if (document.hidden || state.busy) return;
-  if (!state.status || !state.status.healthy) return;
-  if (state.status.backend !== "cloud") return;
-  if (state.cloudVoiceType !== "personal") return;
-  loadVoices(true, state.cloudPage);
-}, 10000);
-
-
