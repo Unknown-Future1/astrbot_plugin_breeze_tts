@@ -83,7 +83,10 @@
 
 
 
-   - 只填文件夹即可
+   ![本地模型目录](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/setup-model-dir.png)
+![本地模型文件](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/setup-model-file.png)
+
+- 只填文件夹即可
    - 目录里有多个量化版本时，在「模型文件」里选一个；留空则自动取第一个
 
    > 还没填模型目录也不会报错：插件只发文字、语音静默跳过，日志里会提示去补配置。
@@ -92,6 +95,8 @@
    填好上面的内容后点**保存**，然后**移步到「服务控制」页启动服务**：
 
    - 刚保存完时，插件会先花几秒探测你设置的端口，所以期间服务页的状态还没出来，属正常
+![服务启动](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/setup-service.png)
+
 - 启动服务
 
 - 就绪后状态变成**在线**，这一步才算完成
@@ -113,6 +118,9 @@
 ## ☁️ 云端分支初步设置
 
 云端分支不启动本地 Breeze 服务，TTS 合成交给 Breeze Blue 官方 API，不占本地显卡和本地模型内存。
+
+![云端 API 配置](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/cloud-config.png)
+
 
 适合：
 
@@ -147,12 +155,17 @@
 
    - 服务页显示「云端在线」。
    - 点「测试连接」应提示云端 API 正常。
+
+![云端服务](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/cloud-service.png)
+
 4. **选择音色**：
 
    - 打开「服务控制」页，云端模式进入「音色工作台」，默认显示「我的克隆音色」。
    - 想用官方音色，切到「官方音色库」。
 
-   > 云端音色 和本地音色 不通用，不能把 `本地克隆好的音色` 直接填到云端。实在想用的话，先用本地服务在试听工作台先合成一段语音，然后下载，丢给官方进行克隆
+   ![云端音色](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/cloud-voice.png)
+
+> 云端音色 和本地音色 不通用，不能把 `本地克隆好的音色` 直接填到云端。实在想用的话，先用本地服务在试听工作台先合成一段语音，然后下载，丢给官方进行克隆
 
 ### 🎙️ 如何设置音色
 
@@ -169,9 +182,17 @@
 - 插件已支持云端参考录音克隆预览和保存；删除仍需去 Breeze Blue 官方控制台，可点分页行左侧的「去删除音色」进入。
 - 新克隆音色不保证在列表第一条，用搜索或刷新即可。
 
+![音色工作台](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/voice-workbench.png)
+
+
 
 
 ## 🖥 服务页面总览
+
+![服务页面总览（本地）](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/service-overview-1.png)
+
+![服务页面总览（云端）](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/service-overview-2.png)
+
 
 
 
