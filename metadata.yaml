@@ -4,6 +4,7 @@ desc: 使用本地部署的 Breeze TTS 2 模型克隆语音，无需 API Key;也
 version: "1.4.2"
 author: 未知の未来
 repo: https://github.com/Unknown-Future1/astrbot_plugin_breeze_tts
+category: media
 tags:
   - 语音
   - TTS
