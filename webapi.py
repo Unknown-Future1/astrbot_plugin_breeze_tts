@@ -26,11 +26,15 @@ import re
 import time
 import webbrowser
 from pathlib import Path
+from urllib.parse import quote
 
 import aiohttp
 from quart import jsonify, request
 
 from astrbot.api import logger
+
+from .sampling_profiles import fresh_seed
+from .speech_tags import parse_speech
 
 MAX_UPLOAD = 5 * 1024 * 1024  # 5 MB：与官方克隆预览限制保持一致
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -91,6 +95,16 @@ def _downloads_dir() -> str:
 
 def _is_wav(raw: bytes) -> bool:
     return len(raw) > 44 and raw[0:4] == b"RIFF" and raw[8:12] == b"WAVE"
+
+def preview_sentence(ref_text: str) -> str:
+    """Pick a fixed, neutral preview line without exposing a text field."""
+    text = str(ref_text or "")
+    has_han = bool(re.search(r"[\u4e00-\u9fff]", text))
+    has_ascii = bool(re.search(r"[A-Za-z]", text))
+    if has_han or not has_ascii:
+        return "你好，我是你的新音色。很高兴认识你。"
+    return "Hello, this is my new voice. It's nice to meet you."
+
 
 
 def register_web_apis(plugin) -> None:
@@ -156,6 +170,11 @@ def register_web_apis(plugin) -> None:
         }
         jobs = getattr(plugin, "synth_jobs", None)
         payload["synth_jobs"] = jobs.recent(5) if jobs else []
+        if not is_cloud():
+            payload["voices"] = [
+                v for v in payload.get("voices", [])
+                if v not in plugin._preview_temp_ids
+            ]
         return jsonify(payload)
 
     # ------------------------------------------------------------- 启动/停止
@@ -356,12 +375,59 @@ def register_web_apis(plugin) -> None:
                     state["cache"].pop(key, None)
             return jsonify(payload)
         details = await _run(manager().voice_details)
+        details = [
+            v for v in details
+            if v.get("id") not in plugin._preview_temp_ids
+        ]
         folder = await _run(manager().voices_dir)
         return jsonify({
             "ok": True,
             "current": getattr(plugin, "voice_id", ""),
             "voices_dir": str(folder) if folder else "",
             "voices": details,
+        })
+
+    async def voice_update():
+        """编辑本地音色的描述和固定 metadata（PATCH /v1/voices/<id>）。"""
+        if is_cloud():
+            return jsonify({"ok": False, "message": "云端音色不支持编辑描述/标签"}), 400
+        body = await request.get_json(silent=True) or {}
+        voice_id = str(body.get("voice_id") or "").strip()
+        if not NAME_RE.match(voice_id):
+            return jsonify({"ok": False, "message": "音色 ID 不合法"}), 400
+        description = str(body.get("description") or "")
+        if len(description.encode("utf-8")) > 4096:
+            return jsonify({"ok": False, "message": "描述最多 4096 字节"}), 400
+        raw_meta = body.get("metadata")
+        if not isinstance(raw_meta, dict):
+            raw_meta = {}
+        allowed = {
+            "gender": {"female", "male", "neutral"},
+            "age": {"child", "teen", "young", "adult", "elder"},
+            "language": {"zh", "en"},
+            "use_case": {"chat", "narration", "character"},
+            "tags": None,
+        }
+        metadata: dict[str, str | None] = {}
+        for key, choices in allowed.items():
+            if key not in raw_meta:
+                continue
+            value = str(raw_meta.get(key) or "").strip()
+            if len(value.encode("utf-8")) > 1024:
+                return jsonify({"ok": False, "message": f"{key} 太长"}), 400
+            if value and choices is not None and value not in choices:
+                return jsonify({"ok": False, "message": f"{key} 的值不支持"}), 400
+            metadata[key] = value or None
+        ok, message, _voice = await plugin.client.update_voice(
+            voice_id,
+            description.strip(),
+            metadata,
+        )
+        if not ok:
+            return jsonify({"ok": False, "message": message}), 400
+        return jsonify({
+            "ok": True,
+            "message": "已保存音色描述和标签",
         })
 
     async def voice_add():
@@ -419,6 +485,95 @@ def register_web_apis(plugin) -> None:
             "voice": detail,
             "message": f"音色已保存：{name}（{detail.get('seconds', 0):.2f} 秒）",
         })
+
+    async def voice_preview():
+        """试听克隆效果：临时 cached voice，生成后立即删除，不落盘。"""
+        if is_cloud():
+            return jsonify({"ok": False, "message": "本地克隆预览只在本地模式可用"}), 400
+        body = await request.get_json(silent=True) or {}
+        ref_text = str(body.get("ref_text") or "").strip()
+        audio_b64 = str(body.get("audio_b64") or "")
+        if not ref_text:
+            return jsonify({"ok": False, "message": "要填这段音频里说的每一个字"}), 400
+        if audio_b64.startswith("data:"):
+            audio_b64 = audio_b64.split(",", 1)[-1]
+        try:
+            raw = base64.b64decode(audio_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return jsonify({"ok": False, "message": "音频数据读不出来，换一个文件试试"}), 400
+        if not raw:
+            return jsonify({"ok": False, "message": "没有收到音频"}), 400
+        if len(raw) > MAX_UPLOAD:
+            return jsonify({"ok": False, "message": "音频太大了（上限 5 MB）"}), 400
+        if not _is_wav(raw):
+            return jsonify({"ok": False, "message": "目前只支持 WAV"}), 400
+
+        try:
+            await asyncio.wait_for(plugin._preview_lock.acquire(), timeout=0.1)
+        except asyncio.TimeoutError:
+            return jsonify({"ok": False, "message": "上一条预览还在生成中，请稍候"}), 409
+
+        try:
+            began = await plugin.begin_synth()
+            if not began:
+                return jsonify({"ok": False, "message": "本地服务未就绪"}), 503
+            plugin.note_activity()
+            temp_id: str | None = None
+            try:
+                form = aiohttp.FormData()
+                form.add_field(
+                    "ref_audio",
+                    raw,
+                    filename="preview.wav",
+                    content_type="audio/wav",
+                )
+                form.add_field("ref_text", ref_text)
+                async with session() as s:
+                    async with s.post(f"{api_base()}/v1/voices", data=form) as resp:
+                        text = await resp.text()
+                        if resp.status != 200:
+                            return jsonify({
+                                "ok": False,
+                                "message": f"服务拒绝了这段音频：{text[:160]}",
+                            }), 400
+                        data = await resp.json(content_type=None)
+                if not isinstance(data, dict) or not data.get("id"):
+                    return jsonify({"ok": False, "message": "服务没有返回临时音色"}), 502
+                temp_id = str(data["id"])
+                plugin._preview_temp_ids.add(temp_id)
+                wav = await plugin.client.synth(
+                    preview_sentence(ref_text),
+                    instructions=None,
+                    cfg_scale=1.0,
+                    speed_ratio=0,
+                    pitch_shift=0,
+                    voice=temp_id,
+                    pad_ms=80,
+                    lead_ms=250,
+                    sampling=None,
+                    seed=42,
+                    volume=1.0,
+                )
+                if not wav:
+                    return jsonify({"ok": False, "message": "预览生成失败，请重试"}), 502
+                return jsonify({
+                    "ok": True,
+                    "audio_b64": plugin.client.to_base64(wav),
+                    "mime": "audio/wav",
+                })
+            finally:
+                if temp_id:
+                    try:
+                        async with session() as s:
+                            await s.delete(
+                                f"{api_base()}/v1/voices/{quote(temp_id, safe='')}"
+                            )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    plugin._preview_temp_ids.discard(temp_id)
+                plugin.end_synth()
+        finally:
+            plugin._preview_lock.release()
 
     async def cloud_clone_preview():
         """官方参考录音克隆预览：生成临时音色，不保存。"""
@@ -521,6 +676,10 @@ def register_web_apis(plugin) -> None:
         text = str(body.get("text") or "").strip()
         if not text:
             return jsonify({"ok": False, "message": "先写点要读的内容"}), 400
+        parts = parse_speech(text, backend=plugin.backend_name, allow_events=True)
+        text = parts.speech
+        if not text:
+            return jsonify({"ok": False, "message": "文本里只有声音标签，没有可朗读内容"}), 400
         if len(text) > 60:
             text = text[:60]
         voice_id = str(body.get("voice_id") or "").strip() or None
@@ -540,40 +699,35 @@ def register_web_apis(plugin) -> None:
             instruction = custom
         elif preset:
             instruction = plugin.style_instruction(preset)
+        elif parts.style:
+            instruction = parts.style
         else:
             instruction = plugin.custom_instruction or plugin.preset_instruction()
-        cfg = plugin.cfg_scale if instruction else 1.0
-        async def do_synth(cfg_value: float) -> bytes | None:
-            try:
-                return await plugin.client.synth(
-                    text,
-                    instructions=instruction or None,
-                    speed_ratio=speed,
-                    cfg_scale=cfg_value,
-                    pitch_shift=pitch,
-                    voice=voice_id,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"{tag()} 试听合成异常：{exc}")
-                return None
-
-        if not await plugin.begin_synth():
-            return jsonify({"ok": False, "message": "服务未就绪，试听暂不可用"}), 503
+        cfg = plugin.cfg_for(instruction, parts.has_events)
+        seed_override = fresh_seed() if body.get("resample") else None
         try:
-            wav = await do_synth(cfg)
-            if not wav and cfg > 1.0:
-                # 带引导的请求在显卡繁忙时可能超时；退回不带引导再试一次
-                logger.debug(f"{tag()} 试听超时/失败，改用不带引导的快速模式重试")
-                wav = await do_synth(1.0)
-            if not wav:
-                return jsonify({"ok": False, "message": "合成失败：服务没返回音频（看服务是否在线）"}), 500
-            return jsonify({
-                "ok": True,
-                "audio_b64": plugin.client.to_base64(wav),
-                "bytes": len(wav),
-            })
-        finally:
-            plugin.end_synth()
+            # 统一走 synthesize()，试听也会登记 TTS 任务。
+            audio_b64 = await plugin.synthesize(
+                None,
+                text,
+                instruction,
+                voice_id=voice_id,
+                speed_ratio=speed,
+                pitch_shift=pitch,
+                cfg_scale=cfg,
+                cfg_fallback=True,
+                seed_override=seed_override,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"{tag()} 试听合成异常：{exc}")
+            audio_b64 = None
+        if not audio_b64:
+            return jsonify({"ok": False, "message": "合成失败：服务没返回音频（看服务是否在线）"}), 500
+        return jsonify({
+            "ok": True,
+            "audio_b64": audio_b64,
+            "bytes": len(base64.b64decode(audio_b64)),
+        })
 
     async def open_external():
         """在系统浏览器打开官方页面（iframe 内 target=_blank 常被沙箱拦截）。"""
@@ -623,7 +777,16 @@ def register_web_apis(plugin) -> None:
     add("voice", voice, ["POST"], "切换音色")
     add("voices", voices, ["GET"], "音色库明细")
     add("voice_add", voice_add, ["POST"], "克隆音色（WAV）")
+    add("voice_preview", voice_preview, ["POST"], "试听克隆效果")
+    add("voice_update", voice_update, ["POST"], "编辑音色描述和标签")
     add("cloud_clone_preview", cloud_clone_preview, ["POST"], "官方克隆预览")
     add("cloud_clone_save", cloud_clone_save, ["POST"], "保存官方克隆音色")
     add("voice_delete", voice_delete, ["POST"], "移除音色")
     add("preview", preview, ["POST"], "试听合成")
+
+
+
+
+
+
+

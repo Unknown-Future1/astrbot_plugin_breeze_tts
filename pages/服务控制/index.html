@@ -92,7 +92,7 @@
       </div>
 
       <p class="mini-note">
-        云端模式不会显示启动/关闭/重启和本地模型目录；切换后端保存后会自动重载插件。
+        云端模式受网络波动或官方服务器影响，加载速度可能较慢，请耐心等待。
       </p>
     </article>
 
@@ -103,18 +103,27 @@
         <span class="muted">本地音色库 · 克隆 · 试听</span>
       </div>
 
+      <div class="searchrow two">
+        <label class="field">
+          <span>搜索音色</span>
+          <input type="text" id="local-voice-search" placeholder="输入名称、描述或标签" />
+        </label>
+        <button type="button" class="ghost" id="local-voice-search-btn">搜索</button>
+      </div>
+
       <div class="voice-table-wrap">
         <table class="voice-table">
           <thead>
             <tr>
-              <th style="width: 34%">音色</th>
-              <th style="width: 12%">时长</th>
+              <th style="width: 28%">音色</th>
+              <th style="width: 24%">标签</th>
               <th>描述</th>
-              <th style="width: 25%"></th>
+              <th style="width: 10%">时长</th>
+              <th style="width: 24%"></th>
             </tr>
           </thead>
           <tbody id="voice-body">
-            <tr><td colspan="4" class="muted">正在读取音色…</td></tr>
+            <tr><td colspan="5" class="muted">正在读取音色…</td></tr>
           </tbody>
         </table>
       </div>
@@ -150,9 +159,16 @@
         <span>描述（可选，方便以后区分）</span>
         <input type="text" id="clone-desc" placeholder="例如：温柔、偏慢、略带气声" />
       </label>
-      <div class="row actions">
-        <button type="button" class="ghost" id="clone-preview-btn">听一下原音频</button>
-        <button type="button" class="primary" id="clone-btn">克隆并保存</button>
+      <div class="clone-action-row">
+        <p class="mini-note clone-status" id="clone-status"></p>
+        <div class="clone-buttons">
+          <button type="button" class="ghost" id="clone-preview-btn">听一下原音频</button>
+          <button type="button" class="primary" id="clone-generate-btn">生成预览</button>
+          <button type="button" class="primary" id="clone-btn" disabled>保存音色</button>
+        </div>
+      </div>
+      <div class="audio-player-slot" id="clone-result">
+        <audio id="clone-preview-audio" controls hidden></audio>
       </div>
 
       <p class="tip studio-foot">
@@ -167,7 +183,7 @@
         <span class="muted">云端音色库 · 克隆 · 试听</span>
       </div>
 
-      <p class="mini-note cloud-voice-hint" id="cloud-voice-status">音色列表需要从 Breeze Blue 云端查询，可能需要 5~30 秒，请稍候。</p>
+      <p class="mini-note cloud-voice-hint" id="cloud-voice-status">云端音色加载受网络波动或官方服务器影响，可能较慢，请耐心等待。</p>
 
       <div class="voice-tabs" role="tablist" aria-label="云端音色库">
         <button type="button" class="voice-tab on" data-cloud-type="personal">我的克隆音色</button>
@@ -189,11 +205,11 @@
               <th style="width: 34%">音色</th>
               <th style="width: 30%">Voice ID</th>
               <th style="width: 20%">来源</th>
-              <th style="width: 16%"></th>
+              <th style="width: 16%; text-align: right; font-weight: 400; font-size: 11px; color: var(--muted); white-space: nowrap;">受网络影响，可能较慢</th>
             </tr>
           </thead>
           <tbody id="cloud-voice-body">
-            <tr><td colspan="4" class="muted">正在读取云端音色…</td></tr>
+            <tr><td colspan="5" class="muted">正在读取云端音色…</td></tr>
           </tbody>
         </table>
       </div>
@@ -282,6 +298,7 @@
           <select id="preview-voice"></select>
         </label>
         <button type="button" class="primary" id="preview-btn">合成试听</button>
+        <button type="button" class="ghost" id="preview-resample-btn">换一版读法</button>
       </div>
       <p class="tip download-hint" id="download-hint">
         试听音频可下载：播放器右侧「⋮」→「下载」，默认存到本机「下载」文件夹。
@@ -292,9 +309,80 @@
     </article>
   </main>
 
+  <div class="modal-backdrop" id="voice-edit-modal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="voice-edit-title">编辑音色</h3>
+        <button type="button" class="ghost tiny" id="voice-edit-close">关闭</button>
+      </div>
+      <label class="field">
+        <span>描述</span>
+        <textarea id="voice-edit-description" maxlength="4096" placeholder="例如：低沉温柔的成年女性，适合深夜电台和旁白。"></textarea>
+      </label>
+      <div class="row">
+        <label class="field">
+          <span>性别</span>
+          <select id="voice-edit-gender">
+            <option value="">未设置</option>
+            <option value="female">女声</option>
+            <option value="male">男声</option>
+            <option value="neutral">中性</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>年龄</span>
+          <select id="voice-edit-age">
+            <option value="">未设置</option>
+            <option value="child">少年</option>
+            <option value="teen">青少年</option>
+            <option value="young">青年</option>
+            <option value="adult">中年</option>
+            <option value="elder">老年</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <label class="field">
+          <span>语言</span>
+          <select id="voice-edit-language">
+            <option value="">未设置</option>
+            <option value="zh">中文</option>
+            <option value="en">英文</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>用途</span>
+          <select id="voice-edit-use-case">
+            <option value="">未设置</option>
+            <option value="chat">聊天</option>
+            <option value="narration">旁白</option>
+            <option value="character">角色</option>
+          </select>
+        </label>
+      </div>
+      <label class="field">
+        <span>标签</span>
+        <input type="text" id="voice-edit-tags" maxlength="512" placeholder="用逗号分隔，例如：温柔,低频,治愈" />
+      </label>
+      <p class="tip">描述和标签只用于展示、搜索和筛选，不会改变 TTS 合成效果。</p>
+      <div class="modal-actions">
+        <button type="button" class="primary" id="voice-edit-save">保存</button>
+        <button type="button" class="ghost" id="voice-edit-cancel">取消</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" hidden></div>
 </div>
 
 <script src="app.js"></script>
 </body>
 </html>
+
+
+
+
+
+
+
+

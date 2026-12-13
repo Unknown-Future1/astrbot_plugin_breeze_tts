@@ -399,16 +399,6 @@ class BreezeCloudClient:
         self._network_fail_streak = 0
         return voice_id
 
-        speed = self.speed
-        if speed_ratio:
-            speed *= 1.0 + max(-50, min(int(speed_ratio), 100)) / 100.0
-        return {
-            "guidance_scale": max(1.0, min(float(cfg_scale or self.guidance_scale), 10.0)),
-            "speed": max(0.5, min(speed, 2.0)),
-            "volume": self.volume,
-            "use_speaker_boost": False,
-        }
-
     def _voice_settings(self, speed_ratio: int, cfg_scale: float) -> dict:
         speed = self.speed
         if speed_ratio:
@@ -541,3 +531,6 @@ class BreezeCloudClient:
     @staticmethod
     def to_base64(wav: bytes) -> str:
         return base64.b64encode(wav).decode("utf-8")
+
+
+

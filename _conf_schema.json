@@ -141,6 +141,90 @@
         "type": "int",
         "default": 90,
         "hint": "单次本地合成的最长等待。如果单次合成超长文本，需要时间会很长，可能超出等待时间。合成会被截停，转为发送文字。默认90s预估可以合成约150字的语音"
+      },
+      "sampling_mode": {
+        "type": "string",
+        "description": "采样模式",
+        "options": [
+          "natural",
+          "stable",
+          "custom"
+        ],
+        "labels": [
+          "自然模式",
+          "稳定模式",
+          "自定义模式"
+        ],
+        "default": "natural",
+        "hint": "自然模式：每次随机种子，语气更灵动；稳定模式：固定种子和较低温度，咬字更稳；自定义模式：展开高级采样参数。"
+      },
+      "sampling_temperature": {
+        "type": "float",
+        "description": "自定义 temperature",
+        "default": 0.9,
+        "min": 0.0,
+        "max": 5.0,
+        "step": 0.05,
+        "condition": {
+          "sampling_mode": "custom"
+        },
+        "hint": "0 表示使用模型默认值，不表示贪心采样。"
+      },
+      "sampling_top_k": {
+        "type": "int",
+        "description": "自定义 top_k",
+        "default": 50,
+        "min": 0,
+        "max": 500,
+        "step": 1,
+        "condition": {
+          "sampling_mode": "custom"
+        },
+        "hint": "0 表示模型默认值；大于 256 会关闭单图加速，可能变慢。"
+      },
+      "sampling_top_p": {
+        "type": "float",
+        "description": "自定义 top_p",
+        "default": 1.0,
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.005,
+        "condition": {
+          "sampling_mode": "custom"
+        },
+        "hint": "0 表示模型默认值；小于 1.0 会关闭单图加速，可能变慢。"
+      },
+      "sampling_repetition_penalty": {
+        "type": "float",
+        "description": "自定义 repetition_penalty",
+        "default": 1.1,
+        "min": 0.0,
+        "max": 3.0,
+        "step": 0.01,
+        "condition": {
+          "sampling_mode": "custom"
+        },
+        "hint": "0 表示模型默认值。"
+      },
+      "sampling_random_seed": {
+        "type": "bool",
+        "description": "自定义模式随机种子",
+        "default": true,
+        "condition": {
+          "sampling_mode": "custom"
+        }
+      },
+      "sampling_seed": {
+        "type": "int",
+        "description": "自定义固定种子",
+        "default": 42,
+        "min": 0,
+        "max": 2147483647,
+        "step": 1,
+        "condition": {
+          "sampling_mode": "custom",
+          "sampling_random_seed": false
+        }
       }
     }
   },
@@ -201,7 +285,7 @@
       "gentle",
       "whisper"
     ],
-    "hint": "normal=自然；gentle=稍慢稍轻；whisper=极慢耳语。仅在自动指令关闭或失败时使用。"
+    "hint": "normal=自然；gentle=稍慢稍轻；whisper=极慢耳语。未写 #语气、未填自定义指令，且自动导演关闭或失败时使用。"
   },
   "custom_instruction": {
     "description": "自定义语气指令",
@@ -239,8 +323,8 @@
   "cfg_scale": {
     "description": "引导强度（1.0 ~ 10.0）",
     "type": "float",
-    "default": 2.0,
-    "hint": "只在有语气指令时生效。1.0 最快但忽略指令；2.0~4.0 是常用范围，再高语气更硬、也可能影响音质。",
+    "default": 2.5,
+    "hint": "有语气指令或本地拟声事件时生效。1.0 最快但忽略指令；2.0~4.0 是常用范围，再高语气更硬、也可能影响音质。",
     "min": 1.0,
     "max": 10.0,
     "step": 0.1
@@ -249,7 +333,16 @@
     "description": "自动生成语气指令",
     "type": "bool",
     "default": true,
-    "hint": "开启后每次合成前会多调一次 LLM，分析这句话的情绪并生成配音指令。更贴合语境，但每条会多几秒。"
+    "hint": "开启后每次合成前会多调一次 LLM，作为自动导演分析语境，生成语气指令，并可能插入一个拟声事件。更贴合语境，但每条会多几秒。"
+  },
+  "auto_instruction_timeout": {
+    "type": "float",
+    "description": "自动导演超时（秒）",
+    "default": 4.0,
+    "min": 2.0,
+    "max": 10.0,
+    "step": 0.5,
+    "hint": "超时后回退预设语气，不阻塞语音。"
   },
   "llm_recognition": {
     "description": "生成指令所用的模型",

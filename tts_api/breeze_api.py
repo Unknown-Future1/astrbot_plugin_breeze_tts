@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 
 import aiohttp
 
@@ -91,6 +92,9 @@ class BreezeTTSClient:
         voice: str | None = None,
         pad_ms: int = 80,
         lead_ms: int = 250,
+        sampling: dict | None = None,
+        seed: int | None = None,
+        volume: float | None = None,
     ) -> bytes | None:
         """
         合成语音，返回处理后 WAV 的字节；失败返回 None（调用方负责降级）。
@@ -101,7 +105,14 @@ class BreezeTTSClient:
         if not text:
             return None
 
-        wav = await self._request_wav(text, instructions, cfg_scale, voice=voice)
+        wav = await self._request_wav(
+            text,
+            instructions,
+            cfg_scale,
+            voice=voice,
+            sampling=sampling,
+            seed=seed,
+        )
         if wav is None:
             return None
 
@@ -118,7 +129,8 @@ class BreezeTTSClient:
         if fixed is not None:
             wav = fixed
 
-        adjusted = audio_ops.adjust_volume(wav, self.volume)
+        effective_volume = self.volume if volume is None else volume
+        adjusted = audio_ops.adjust_volume(wav, effective_volume)
         if adjusted is not None:
             wav = adjusted
 
@@ -130,6 +142,8 @@ class BreezeTTSClient:
         instructions: str | None,
         cfg_scale: float | None = None,
         voice: str | None = None,
+        sampling: dict | None = None,
+        seed: int | None = None,
     ) -> bytes | None:
         """带 409 退避的实际请求"""
         payload = {
@@ -143,6 +157,18 @@ class BreezeTTSClient:
             payload["voice"] = chosen
         if instructions:
             payload["instructions"] = instructions
+        if seed is not None:
+            payload["seed"] = int(seed)
+        if sampling:
+            for key in (
+                "temperature",
+                "top_k",
+                "top_p",
+                "repetition_penalty",
+            ):
+                value = sampling.get(key)
+                if value is not None:
+                    payload[key] = value
 
         delays = (0.3, 0.6, 1.2)  # 409 退避节奏（秒）
         attempts = len(delays) + 1
@@ -191,6 +217,45 @@ class BreezeTTSClient:
 
         return None
 
+    async def update_voice(
+        self,
+        voice_id: str,
+        description: str,
+        metadata: dict[str, str | None],
+    ) -> tuple[bool, str, dict | None]:
+        """PATCH 本地音色描述和 metadata。
+
+        返回 (ok, message, voice)；metadata 传 None 表示删除该字段。
+        """
+        voice_id = str(voice_id or "").strip()
+        if not voice_id:
+            return False, "音色 ID 不能为空", None
+        payload = {
+            "description": str(description or ""),
+            "metadata": metadata,
+        }
+        try:
+            to = aiohttp.ClientTimeout(total=max(5.0, self.timeout / 4))
+            async with aiohttp.ClientSession(timeout=to) as session:
+                async with session.patch(
+                    f"{self.base}/v1/voices/{voice_id}",
+                    json=payload,
+                ) as resp:
+                    text = await resp.text()
+                    if resp.status != 200:
+                        return False, f"服务拒绝了修改：{text[:160]}", None
+                    try:
+                        data = json.loads(text)
+                    except (TypeError, ValueError):
+                        data = None
+                    return True, "已保存", data if isinstance(data, dict) else None
+        except asyncio.TimeoutError:
+            return False, "修改超时，服务没有响应", None
+        except aiohttp.ClientError as exc:
+            return False, f"网络错误：{exc}", None
+        except Exception as exc:  # noqa: BLE001
+            return False, f"修改失败：{type(exc).__name__}", None
+
     # ---------------------------------------------------------------- 工具
     async def list_voices(self) -> list[str]:
         """列出服务端已保存的音色 ID（用于启动自检）"""
@@ -201,7 +266,11 @@ class BreezeTTSClient:
                     if resp.status != 200:
                         return []
                     data = await resp.json(content_type=None)
-                    return [str(v.get("id")) for v in data if isinstance(v, dict)]
+                    return [
+                        str(v.get("id"))
+                        for v in data
+                        if isinstance(v, dict) and v.get("id") and v.get("saved")
+                    ]
         except Exception:  # noqa: BLE001
             return []
 
@@ -209,4 +278,7 @@ class BreezeTTSClient:
     def to_base64(wav: bytes) -> str:
         """转成 AstrBot 的 Record.fromBase64 需要的字符串"""
         return base64.b64encode(wav).decode("utf-8")
+
+
+
 

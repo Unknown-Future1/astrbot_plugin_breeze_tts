@@ -5,7 +5,7 @@
   本地模式无需 API Key；也可切换到 <strong>Breeze Blue 官方云端 API</strong>。
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.1-blue" alt="version" />
+  <img src="https://img.shields.io/badge/version-1.4.2-blue" alt="version" />
   <img src="https://img.shields.io/badge/AstrBot-%E2%89%A5%204.29.3-orange" alt="astrbot" />
   <img src="https://img.shields.io/badge/backend-Breeze%20TTS%202%20%2F%20Breeze%20Blue-4f9cf9" alt="backend" />
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license" />
@@ -42,6 +42,8 @@
 | --- | --- |
 | 🆓 **完全免费** | 本地推理，无 API Key、不按字计费、不依赖外网 |
 | 🎙️ 音色克隆 | 3~10 秒参考音频 + 准确转写即可复刻音色 |
+| 🏷️ 音色标签 | 本地音色可编辑描述、性别、年龄、语言、用途和标签，方便搜索和区分 |
+| 🎭 拟声事件 | 本地支持 `(sigh)` / `(laugh)` / `[笑]` / `[叹气]` 等，标签只进合成，不进可见文字 |
 | 🎭 语气控制 | LLM 分析情绪自动生成配音指令，也可手写 |
 | ⚡ **精确语速** | 内置 WSOLA 时间伸缩，音调不变，实测误差 0%（不是靠提示词"约一下"） |
 | 🎚️ **音调调节** | ±12 半音，**变调不改时长**；FFT 实测频率误差 < 0.6% |
@@ -50,7 +52,7 @@
 | 🚫 屏蔽词 | 不适合朗读的内容自动跳过 |
 | 🛠️ LLM 工具 | `clone_tts` 让模型主动说话（随插件启用，无单独开关） |
 | 🖥️ **服务控制页** | 面板里选模型目录，一键启动/停止本地服务，看实时状态和日志 |
-| ⌨️ **/tts 点播** | `/tts 要念的话` 手工合成；可加 `[语气]` 或 `语气\|` 自己定情绪 |
+| ⌨️ **/tts 点播** | `/tts 要念的话` 手工合成；可加 `#语气` 和 `[事件]` 自己定情绪 |
 | 🛡️ 优雅降级 | 服务挂了只记日志，**绝不吞掉文字回复**，失败时直接发原文 |
 | 💤 **空闲自动休眠** | 最后一条语音后 N 分钟自动停服务释放显存；下次语音自动拉起（约 3 秒） |
 | 🔥 **冷启动预热** | 服务离线时，在 LLM 思考期间后台拉起，隐藏约 3 秒启动耗时 |
@@ -80,27 +82,27 @@
 1. **装插件**：AstrBot 面板 → 插件市场 → 搜索「Breeze TTS 克隆语音」（或 `astrbot_plugin_breeze_tts`），点安装、等它装完
 
 2. **填模型目录**：插件设置 → 基础设置 → 选「」插件设置中点击基础设置选择本地基础设置，「本地模型目录」填放刚刚下载完模型的那个文件夹，例如 `D:\Breeze-TTS-2.cpp`
-
-
-
+   
+   
+   
    ![本地模型目录](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/setup-model-dir.png)
 ![本地模型文件](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/setup-model-file.png)
 
 - 只填文件夹即可
    - 目录里有多个量化版本时，在「模型文件」里选一个；留空则自动取第一个
-
+   
    > 还没填模型目录也不会报错：插件只发文字、语音静默跳过，日志里会提示去补配置。
-
+   
 3. **确认端口**：默认 `9000`，可以自己改，但不要填被其他服务占用的端口。
    填好上面的内容后点**保存**，然后**移步到「服务控制」页启动服务**：
-
+   
    - 刚保存完时，插件会先花几秒探测你设置的端口，所以期间服务页的状态还没出来，属正常
 ![服务启动](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@62432f45a29c316a4c32c4d700b05009fba2b54b/docs/setup-service.png)
 
 - 启动服务
-
+  
 - 就绪后状态变成**在线**，这一步才算完成
-
+  
 4. **设置音色**：默认自动使用服务端**第一个音色**
    想换音色、或者服务端还一个音色都没有时，看下面「如何设置音色」。
 
@@ -140,13 +142,13 @@
 1. **切换到云端后端**：插件设置 → 基础设置 → 选「云端 API」。基础设置选择本地基础设置
 
 2. **填写 API 地址和 API Key**：
-
+   
 - API 地址保持默认：
-
+  
      ```text
      https://api.breeze.blue/v1
   ```
-
+  
    - API Key 在 Breeze Blue 的开发者控制台创建：[获取 API Key](https://breezeblue.ai/zh/app/developer/api-keys)：https://breezeblue.ai/zh/app/developer/api-keys
      API Key 保存后会进行 Windows DPAPI 加密。
 - 保存后插件会自动重载
@@ -218,21 +220,45 @@
 /tts 今天天气不错，一起去海边吧
 ```
 
-想自己定语气就加前缀，不加则交给 LLM 自动分析这句话的情绪：
+想自己定语气就写 `#语气`，不写则交给 LLM 自动分析这句话的情绪：
 
+```text
+/tts 今天天气不错，一起去海边吧
+
+/tts #温柔 晚安啦。                  ← 单 #：语气 + 空格 + 正文
+/tts #温柔# 晚安啦。                 ← 双 # 也支持
+/tts #温柔 语速慢一点# 晚安啦。      ← 双 #：语气内部可以有空格
 ```
-/tts [温柔一点]今天天气不错      ← 方括号 + 内容，不加空格
-/tts 温柔一点|今天天气不错       ← 竖线分隔（正文里别带竖线）
+
+> 单 `#` 只取到第一个空白；语气本身带空格时用双 `#` 包起来。
+
+## 加拟声事件
+
+事件标签可以放在正文任意位置，也可以单独使用：
+
+```text
+/tts [笑] 你真逗。                        ← 先笑一声，再正常念
+/tts #带笑意 你真逗。                     ← 不插入笑声，全程笑着念
+/tts 我今天真的[叹气]有点累。             ← 句中叹气
+/tts #无奈 [叹气] 算了，当我没问。        ← 无奈语气 + 句首叹气
+/tts #耳语 别出声，[停顿] 跟我来。        ← 耳语语气 + 句中停顿
 ```
+
+常用事件：
+
+```text
+[笑] [轻笑] [叹气] [清嗓子] [咳嗽] [打哈欠] [停顿]
+```
+
+英文事件 `(sigh)` / `(laugh)` / `(cough)` / `(clears throat)` 继续兼容，教程建议统一用中文标签。
+
+事件标签只进入合成文本，不会出现在聊天可见文字里；云端会自动忽略。
 
 不受触发概率影响，走的是同一套合成链路（语速、音调、语气指令都生效）。
 日志里会打印实际用的语气：`[BreezeTTS] 语气指令：… | 文本：…`
 
 ![QQ 里 /tts 的实际效果](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@4061292250eec9661a6e0fe0b9489f003339f837/docs/tts-effect.png)
-
-![方括号写法的 /tts](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@b8d9517412ca2acc67006951f2015008785a8233/docs/tts-style-bracket.png)
-
-![竖线写法的 /tts](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@b8d9517412ca2acc67006951f2015008785a8233/docs/tts-style-pipe.png)
+![指令发语音效果](https://gcore.jsdelivr.net/gh/Unknown-Future1/astrbot_plugin_breeze_tts@44d3a7637c0313a676bede1671d908989960b667/docs/tts-command.png)
 
 ---
 
@@ -267,6 +293,21 @@
 | 关闭分段 | 恢复整段合成；长文本可能超时，建议同时调小上限 |
 
 > 分段切在标点上，普通陈述接缝较自然；带强烈情绪时句间音高可能跳 5~6 半音，属正常现象。
+
+## 🎛 采样模式
+
+本地 Breeze 支持三档采样：
+
+| 档位      | 行为                                                         |
+| --------- | ------------------------------------------------------------ |
+| `natural` | 默认；每次合成随机 seed，同台词有自然差异                    |
+| `stable`  | 固定 seed=42，`temperature=0.65`、`top_k=20`，咬字更稳，事件更弱 |
+| `custom`  | 自己填 temperature / top_k / top_p / repetition_penalty / seed |
+
+长回复分段时，整条消息共用一个 base seed，不会每段各抽一次。
+
+服务页试听区的「换一版读法」只对本次试听重新生成 seed，不修改配置；
+natural 每次试听本来就是新的一版。
 
 ## 🔧 常见问题排查
 
@@ -324,7 +365,7 @@ AstrBot 默认自带 numpy，正常情况不会出现；若真出现，重装 As
 服务启动时**没有带 `--voices-dir`**，默认只读工作目录下的 `voices/`。
 用附带的启动脚本（已固定 `--voices-dir`），或手动补上参数。
 
----
+
 
 ## ⚙️ 配置说明
 
@@ -348,11 +389,19 @@ AstrBot 默认自带 numpy，正常情况不会出现；若真出现，重装 As
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `cfg_scale` | `float` | `2.0` | 引导强度 1.0~10.0，常用 2.0~4.0，**只在有语气指令时生效** |
+| `cfg_scale` | `float` | `2.5` | 引导强度 1.0~10.0，常用 2.0~4.0，**有语气指令或本地拟声事件时生效** |
 | `local.timeout` | `int` | `90` | 本地单次合成最长等待（秒） |
+| `local.sampling_mode` | `string` | `natural` | `natural` 自然（随机种子）、`stable` 稳定（固定种子+低温）、`custom` 自定义 |
+| `local.sampling_temperature` | `float` | `0.9` | custom 模式专用 |
+| `local.sampling_top_k` | `int` | `50` | custom 模式专用 |
+| `local.sampling_top_p` | `float` | `1.0` | custom 模式专用 |
+| `local.sampling_repetition_penalty` | `float` | `1.1` | custom 模式专用 |
+| `local.sampling_random_seed` | `bool` | `true` | custom 模式：每次随机种子 |
+| `local.sampling_seed` | `int` | `42` | custom 模式：固定种子 |
 | `cloud.timeout` | `int` | `90` | 云端单次合成最长等待（秒） |
 | `local.idle_stop_minutes` | `int` | `5` | 本地自动休眠分钟数；**0 = 永不休眠/常驻** |
 | `enable_auto_instruction` | `bool` | `true` | 每次合成前多调一次 LLM 分析情绪生成配音指令 |
+| `auto_instruction_timeout` | `float` | `4.0` | 自动语气分析超时（秒），超时回退预设 |
 | `llm_recognition` | `string` | `""` | 生成指令所用模型，留空=当前会话模型 |
 | `custom_instruction` | `text` | `""` | 手写指令，**优先级最高**，填了就用它 |
 | 工具调用长度 | 固定校验 | 与普通回复共用 `min_length` 和 1000 字防呆上限 |
@@ -384,21 +433,56 @@ AstrBot 默认自带 numpy，正常情况不会出现；若真出现，重装 As
 
 ### 语气指令的优先级
 
-```
-自定义指令 custom_instruction（填了就用，最高）
-      ↓ 否则
-自动指令（LLM 分析这句话的情绪，默认开启）
-      ↓ 否则
-静态预设 style_preset（normal / gentle / whisper）
+一句话：**从上往下找，找到第一个非空的就停，后面的全部不看。**
+
+### `/tts` 手动点播
+
+```text
+1. /tts 里写的 #语气
+2. 插件设置里的 custom_instruction
+3. 自动导演（LLM 分析情绪）
+4. style_preset（normal / gentle / whisper）
 ```
 
-**没有指令时自动用 `cfg_scale = 1.0`**（最快）；有指令时才用配置值（默认 2.0）。
+只要写了 `#语气`，第 2、3、4 步都不执行。
+
+### `clone_tts` 工具
+
+```text
+1. context_texts
+2. text 里开头的 [语气:...]（静默兼容）
+3. custom_instruction
+4. style_preset
+5. 自动导演（仅当前面都为空）
+```
+
+### 普通聊天自动语音
+
+```text
+1. custom_instruction
+2. 自动导演
+3. style_preset
+```
+
+普通聊天不解析 `#语气`。即使模型回复里写了 `[语气:...]`，也只会从显示文本里剥掉，不会当作声音指令。
+
+### 网页「合成试听」
+
+```text
+1. 试听框里的自定义指令
+2. 试听框里的风格预设
+3. 文本开头的 [语气:...]（静默兼容）
+4. 插件全局 custom_instruction / style_preset
+```
+
+**没有指令且没有拟声事件时自动用 `cfg_scale = 1.0`**（最快）；有指令或本地拟声事件时才用配置值（默认 2.5）。
+
 
 ---
 
 ## 🧪 测试记录
 
-1.4.1 回归结果：`58 pass / 0 fail`，覆盖双后端、配置迁移、DPAPI、工具长度、本地/云端 mock 合成和云端请求格式。
+1.4.2 回归结果：`58 pass / 0 fail`，覆盖双后端、配置迁移、DPAPI、工具长度、本地/云端 mock 合成和云端请求格式。
 
 完整记录见 [TEST-RECORD.md](TEST-RECORD.md)。
 
@@ -417,3 +501,30 @@ AstrBot 默认自带 numpy，正常情况不会出现；若真出现，重装 As
 
 > **注意**：MIT 只覆盖本插件的代码。
 > Breeze TTS 2 的**模型权重**使用 BreezeBlue Research 非商用许可，与本项目许可证无关。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

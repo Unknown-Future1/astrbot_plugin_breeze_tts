@@ -537,6 +537,7 @@ class ServiceManager:
                 "frames": int(item.get("frames") or 0),
                 "ref_text": str(item.get("ref_text") or ""),
                 "description": str(item.get("description") or ""),
+                "metadata": item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
                 "file": str(folder / f"{vid}.breeze") if folder else "",
                 "file_exists": bool(folder and (folder / f"{vid}.breeze").exists()),
             })
