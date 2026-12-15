@@ -259,7 +259,7 @@
       "split_max_chars": {
         "type": "int",
         "description": "每段最大字数",
-        "hint": "优先在句号切，单句过长才退到逗号。",
+        "hint": "优先在句末切，单句过长才退到逗号。声音事件不计字数，短句可能合并。",
         "default": 30
       },
       "split_gap_ms": {
@@ -334,6 +334,13 @@
     "type": "bool",
     "default": true,
     "hint": "开启后每次合成前会多调一次 LLM，作为自动导演分析语境，生成语气指令，并可能插入一个拟声事件。更贴合语境，但每条会多几秒。"
+  },
+  "event_mode": {
+    "description": "本地自动声音事件",
+    "type": "string",
+    "options": ["跟随语气", "关闭", "克制", "自然", "丰富"],
+    "default": "跟随语气",
+    "hint": "跟随语气仅在自动分析时按自然档插入。独立选择克制、自然或丰富，即使固定语气也可调用导演。每条最多一个，手写标签优先。云端忽略。"
   },
   "auto_instruction_timeout": {
     "type": "float",

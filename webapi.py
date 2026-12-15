@@ -19,8 +19,11 @@
 from __future__ import annotations
 
 import asyncio
+from .preview_history import operate, scope
+from .speech_tags import event_layout, LOCAL_EVENTS, _GROUPS, _category
 import base64
 import binascii
+import json
 import os
 import re
 import time
@@ -33,8 +36,10 @@ from quart import jsonify, request
 
 from astrbot.api import logger
 
+from .delivery_director import _resolve_provider_id, resolve_delivery
+from .utils.secret_store import decrypt_secret, encrypt_secret, is_encrypted
 from .sampling_profiles import fresh_seed
-from .speech_tags import parse_speech
+from .speech_tags import has_speech_events, parse_speech
 
 MAX_UPLOAD = 5 * 1024 * 1024  # 5 MB：与官方克隆预览限制保持一致
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -106,6 +111,14 @@ def preview_sentence(ref_text: str) -> str:
     return "Hello, this is my new voice. It's nice to meet you."
 
 
+def clean_design_description(text: str) -> str:
+    """Clean one LLM-generated voice description."""
+    text = str(text or "")
+    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.I)
+    text = text.strip().strip("\"'“”‘’「」").strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:300]
+
 
 def register_web_apis(plugin) -> None:
     base = f"/{plugin.name}"
@@ -131,17 +144,56 @@ def register_web_apis(plugin) -> None:
     def tag() -> str:
         return "[BreezeTTS][cloud]" if is_cloud() else "[BreezeTTS][local]"
 
-    cloud_voice_state = {"cache": {}, "fail_until": 0.0}
+    cloud_voice_state = {"cache": {}, "flights": {}, "failures": {}, "version": 0}
+
+    def invalidate_library(*, account=False):
+        state = cloud_voice_state
+        state["version"] += 1
+        state["failures"].clear()
+        if account:
+            state["cache"].clear()
+        else:
+            # Retain a stale fallback until the refreshed library arrives.
+            for key, (stamp, payload) in list(state["cache"].items()):
+                if key[0] != "default":
+                    state["cache"][key] = (stamp, {**payload, "invalidated": True})
+
+    cloud_design_lock = asyncio.Lock()
+    local_save_lock = asyncio.Lock()
+
+    def live_cloud_key() -> str:
+        """优先从插件配置里现读密钥（设置页改了这里也能看到），读不到再用内存里的。"""
+        try:
+            cfg = plugin.config.get("cloud")
+            raw = str((cfg or {}).get("api_key") or "").strip() if isinstance(cfg, dict) else ""
+        except Exception:  # noqa: BLE001
+            raw = ""
+        if raw:
+            if is_encrypted(raw):
+                return decrypt_secret(raw) or getattr(plugin, "cloud_api_key", "")
+            return raw
+        return getattr(plugin, "cloud_api_key", "") or ""
+
+    def mask_key(key: str) -> str:
+        key = (key or "").strip()
+        if not key:
+            return ""
+        head = key[:12] if len(key) > 12 else key[:4]
+        return head + "•" * 20
 
     async def status():
         if is_cloud():
-            healthy = await plugin.client.health(timeout=3.0)
+            if request.args.get("check") == "1":
+                plugin.client.clear_health_cache()
+            healthy = await plugin.client.health(timeout=6.0)
             payload = {
                 "backend": "cloud",
                 "service_running": False,
                 "healthy": bool(healthy),
+                "connection_state": getattr(plugin.client,"connection_state","online" if healthy else "error"),
                 "api": getattr(plugin, "cloud_base_url", ""),
-                "api_key_configured": bool(getattr(plugin, "cloud_api_key", "")),
+                "api_key_configured": bool(live_cloud_key()),
+                "api_key_masked": mask_key(live_cloud_key()),
                 "cloud_voice_library_url": "https://breezeblue.ai/zh/voice-library",
                 "cloud_clone_url": "https://breezeblue.ai/zh/app/voice-clone",
                 "port": 0,
@@ -156,16 +208,18 @@ def register_web_apis(plugin) -> None:
             payload = await _run(manager().status)
             payload["backend"] = "local"
         # 页面只额外需要「当前音色」；端口/模型/目录在 status() 里已经有了，不再重复回
+        payload["history_scope"] = scope(plugin)
         payload["config"] = {"voice_id": getattr(plugin, "voice_id", "")}
         # 试听区要用的风格预设；文案与设置页保持一致
         payload["presets"] = [
+            {"id": "auto", "label": "自动生成语气指令"},
             {"id": "normal", "label": "自然"},
             {"id": "gentle", "label": "温柔（稍慢、偏轻）"},
             {"id": "whisper", "label": "耳语（极慢、很小声）"},
         ]
         payload["downloads_dir"] = _downloads_dir()
         payload["defaults"] = {
-            "style_preset": getattr(plugin, "style_preset", "normal"),
+            "style_preset": "auto",
             "custom_instruction": getattr(plugin, "custom_instruction", ""),
         }
         jobs = getattr(plugin, "synth_jobs", None)
@@ -176,6 +230,36 @@ def register_web_apis(plugin) -> None:
                 if v not in plugin._preview_temp_ids
             ]
         return jsonify(payload)
+
+    # ------------------------------------------------------------- 云端 API Key
+    async def cloud_api_key():
+        """保存云端 API Key：加密写入插件配置，并立刻刷新运行中的云端客户端。"""
+        body = await request.get_json(silent=True) or {}
+        key = str(body.get("api_key") or "").strip()
+        if len(key) < 8 or any(ch.isspace() for ch in key):
+            return jsonify({"ok": False, "message": "API Key 格式不对，请完整粘贴 brz_ 开头的密钥"}), 400
+        merged = dict(plugin.config)
+        cloud = dict(merged.get("cloud") or {})
+        cloud["api_key"] = encrypt_secret(key) or key
+        merged["cloud"] = cloud
+        try:
+            plugin.config.save_config(merged)
+        except Exception:  # noqa: BLE001
+            return jsonify({"ok": False, "message": "保存配置失败，看一下 AstrBot 日志"}), 500
+        plugin.cloud_api_key = key
+        if is_cloud():
+            plugin.client.replace_api_key(key)
+            plugin.cloud_voice_name = ""
+            invalidate_library(account=True)
+        healthy = False
+        if is_cloud():
+            healthy = bool(await plugin.client.health(timeout=6.0))
+        return jsonify({
+            "ok": True,
+            "healthy": healthy,
+            "api_key_masked": mask_key(key),
+            "message": "API Key 已保存并同步到插件设置" + ("，连接正常" if healthy else ""),
+        })
 
     # ------------------------------------------------------------- 启动/停止
     async def start():
@@ -207,7 +291,7 @@ def register_web_apis(plugin) -> None:
 
     async def restart():
         if is_cloud():
-            healthy = await plugin.client.health(timeout=3.0)
+            healthy = await plugin.client.health(timeout=6.0)
             return jsonify({
                 "ok": True,
                 "ready": False,
@@ -231,6 +315,8 @@ def register_web_apis(plugin) -> None:
         voice_id = str(raw).strip()
 
         if is_cloud():
+            if body.get("source") == "local_design":
+                return jsonify({"ok": False, "message": "当前已切换到云端，无法应用本地音色"}), 400
             merged = dict(plugin.config)
             cloud = dict(merged.get("cloud") or {})
             cloud["voice_id"] = voice_id
@@ -243,7 +329,6 @@ def register_web_apis(plugin) -> None:
             plugin.cloud_voice_id = voice_id
             plugin.client.voice = voice_id
             plugin.cloud_voice_name = await plugin.client.voice_name(voice_id) if voice_id else ""
-            cloud_voice_state["cache"].clear()
             label = plugin.cloud_voice_name or voice_id
             return jsonify({
                 "ok": True,
@@ -299,81 +384,120 @@ def register_web_apis(plugin) -> None:
                 "yes",
             }
             cache_key = (voice_type, page, page_size, search, token)
-            now = time.monotonic()
             state = cloud_voice_state
-            cached = state["cache"].get(cache_key)
-            if not refresh:
-                if cached and now - cached[0] < 10:
-                    return jsonify(cached[1])
-                if now < state["fail_until"]:
-                    if cached:
-                        payload = dict(cached[1])
-                        payload["cached"] = True
-                        return jsonify(payload)
-                    return jsonify({
+            if request.args.get("changed") == "1":
+                invalidate_library()
+            version = state["version"]
+            cache = state["cache"]
+            now = time.monotonic()
+            cached = cache.get(cache_key)
+            failure = state["failures"].get(cache_key)
+            cooling = failure and failure[0] > now
+            ttl = 1800 if voice_type == "default" else 60
+
+            def fallback(message="", revalidate=False):
+                if cached:
+                    stamp, data = cached
+                    return jsonify(
+                        {
+                            **data,
+                            "current": getattr(plugin, "voice_id", ""),
+                            "cached": True,
+                            "age": int(time.monotonic() - stamp),
+                            "message": message,
+                            "revalidate": revalidate,
+                        }
+                    )
+                return jsonify(
+                    {
                         "ok": True,
-                        "backend": "cloud",
-                        "current": getattr(plugin, "voice_id", ""),
+                        "error": True,
                         "voices": [],
                         "page": page,
                         "has_more": False,
-                        "next_page_token": "",
-                        "page_size": page_size,
-                        "error": True,
-                    })
-            data = await plugin.client.voices_page(
-                search=search,
-                voice_type=voice_type,
-                page=page,
-                page_size=page_size,
-                token=token,
-            )
-            if data.get("error"):
-                state["fail_until"] = now + 15
-                if cached and not refresh:
-                    payload = dict(cached[1])
-                    payload["cached"] = True
-                    return jsonify(payload)
-                return jsonify({
+                        "message": message,
+                    }
+                )
+
+            if not refresh:
+                if cooling:
+                    return fallback(failure[1])
+                if cached and not cached[1].get("invalidated") and now - cached[0] < ttl:
+                    return fallback()
+                if cached and request.args.get("wait") != "1":
+                    # UI paints stale data first and immediately requests wait=1.
+                    return fallback(revalidate=True)
+
+            async def update():
+                if version != state["version"]:
+                    return None
+                try:
+                    data = await plugin.client.voices_page(
+                        search=search,
+                        voice_type=voice_type,
+                        page=page,
+                        page_size=page_size,
+                        token=token,
+                    )
+                except Exception as exc:
+                    logger.warning("音色查询失败 %s", type(exc).__name__)
+                    data = {"error": True}
+                if version != state["version"]:
+                    return None
+                if data.get("error"):
+                    msg = data.get("message") or "音色查询失败，请稍后手动刷新"
+                    failures = state["failures"]
+                    if len(failures) >= 60:
+                        failures.pop(next(iter(failures)))
+                    failures[cache_key] = (time.monotonic() + 15, msg)
+                    return {"error": True, "message": msg}
+                state["failures"].pop(cache_key, None)
+                payload = {
                     "ok": True,
                     "backend": "cloud",
-                    "current": getattr(plugin, "voice_id", ""),
-                    "voices": [],
+                    "voices_dir": "",
+                    "voices": [
+                        {
+                            "id": v.get("id"),
+                            "name": v.get("name", ""),
+                            "origin": v.get("origin", ""),
+                            "language": v.get("language", ""),
+                            "preview_url": v.get("preview_url", ""),
+                            "seconds": 0,
+                        }
+                        for v in data.get("voices", [])
+                        if isinstance(v, dict)
+                    ],
                     "page": page,
-                    "has_more": False,
-                    "next_page_token": "",
                     "page_size": page_size,
-                    "error": True,
-                })
-            items = data.get("voices", [])
-            payload = {
-                "ok": True,
-                "backend": "cloud",
-                "current": getattr(plugin, "voice_id", ""),
-                "voices_dir": "",
-                "voices": [
-                    {
-                        "id": v.get("id"),
-                        "name": v.get("name", ""),
-                        "origin": v.get("origin", ""),
-                        "language": v.get("language", ""),
-                        "preview_url": v.get("preview_url", ""),
-                        "seconds": 0,
-                    }
-                    for v in items if isinstance(v, dict)
-                ],
-                "page": data.get("page", page),
-                "has_more": bool(data.get("has_more")),
-                "next_page_token": data.get("next_page_token", ""),
-                "page_size": page_size,
-                "error": False,
-            }
-            state["cache"][cache_key] = (now, payload)
-            if len(state["cache"]) > 60:
-                oldest = sorted(state["cache"].items(), key=lambda item: item[1][0])[:20]
-                for key, _ in oldest:
-                    state["cache"].pop(key, None)
-            return jsonify(payload)
+                    "has_more": bool(data.get("has_more")),
+                    "next_page_token": data.get("next_page_token", ""),
+                    "error": False,
+                }
+                cache[cache_key] = (time.monotonic(), payload)
+                if len(cache) > 60:
+                    cache.pop(min(cache, key=lambda k: cache[k][0]))
+                return payload
+
+            flights = state["flights"]
+            key = (version, cache_key)
+            task = flights.get(key)
+            if task is None or task.done():
+                task = asyncio.create_task(update())
+                flights[key] = task
+
+                def release(done):
+                    if flights.get(key) is done:
+                        flights.pop(key)
+                    if not done.cancelled():
+                        done.exception()
+                task.add_done_callback(release)
+            result = await asyncio.shield(task)
+            if version != state["version"] or result is None:
+                return jsonify({"error": True, "message": "音色库已变更，请刷新"})
+            if result.get("error"):
+                return fallback(result["message"])
+            return jsonify({**result, "current": getattr(plugin,"voice_id","")})
         details = await _run(manager().voice_details)
         details = [
             v for v in details
@@ -469,15 +593,32 @@ def register_web_apis(plugin) -> None:
         form.add_field("name", name)
         if description:
             form.add_field("description", description)
+        design = body.get("source") == "local_design"
+        if design:
+            language = body.get("language")
+            tags = str(body.get("tags") or "").strip()
+            if language not in ("zh", "en") or len(tags) > 200 or len(description) > 300:
+                return jsonify({"ok": False, "message": "请检查设计音色的语言、描述和标签"}), 400
+            metadata = {"language": language}
+            if tags:
+                metadata["tags"] = tags
+            form.add_field("metadata", json.dumps(metadata, ensure_ascii=False))
 
         try:
-            async with session() as s:
+            async with local_save_lock, session() as s:
+                # 本地服务允许同名覆盖。所有新增入口均需防止覆盖已有音色。
+                async with s.get(f"{api_base()}/v1/voices") as existing:
+                    voices = await existing.json(content_type=None) if existing.status == 200 else None
+                if not isinstance(voices, list):
+                    return jsonify({"ok": False, "message": "无法确认音色 ID 是否可用"}), 502
+                if any(str(v.get("id")).casefold() == name.casefold() for v in voices):
+                    return jsonify({"ok": False, "message": "音色 ID 已存在，请换一个"}), 409
                 async with s.post(f"{api_base()}/v1/voices", data=form) as resp:
                     text = await resp.text()
                     if resp.status != 200:
                         return jsonify({"ok": False, "message": f"服务拒绝了这段音频：{text[:160]}"}), 400
-        except aiohttp.ClientError as exc:
-            return jsonify({"ok": False, "message": f"连不上本地服务：{type(exc).__name__}"}), 500
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            return jsonify({"ok": False, "message": f"本地服务未正确响应，请检查音色库后再试（{type(exc).__name__}）"}), 502
 
         detail = next((v for v in await _run(manager().voice_details) if v["id"] == name), {})
         return jsonify({
@@ -492,6 +633,9 @@ def register_web_apis(plugin) -> None:
             return jsonify({"ok": False, "message": "本地克隆预览只在本地模式可用"}), 400
         body = await request.get_json(silent=True) or {}
         ref_text = str(body.get("ref_text") or "").strip()
+        verify_text = str(body.get("verify_text") or "").strip()
+        if verify_text and (not 2 <= len(verify_text) <= 200 or verify_text == ref_text):
+            return jsonify({"ok": False, "message": "请用另一句 2~200 字的台词验证"}), 400
         audio_b64 = str(body.get("audio_b64") or "")
         if not ref_text:
             return jsonify({"ok": False, "message": "要填这段音频里说的每一个字"}), 400
@@ -542,7 +686,7 @@ def register_web_apis(plugin) -> None:
                 temp_id = str(data["id"])
                 plugin._preview_temp_ids.add(temp_id)
                 wav = await plugin.client.synth(
-                    preview_sentence(ref_text),
+                    verify_text or preview_sentence(ref_text),
                     instructions=None,
                     cfg_scale=1.0,
                     speed_ratio=0,
@@ -575,6 +719,168 @@ def register_web_apis(plugin) -> None:
         finally:
             plugin._preview_lock.release()
 
+    DESIGN_LANGUAGES = {"zh", "en"}
+    DESIGN_STYLES = {
+        "auto": 3.0,
+        "expressive": 2.2,
+        "creative": 3.6,
+        "strong": 5.0,
+    }
+
+    async def local_design_preview():
+        """一次生成一条无参考音频的样音，不注册音色，不使用默认声线。"""
+        if is_cloud():
+            return jsonify({"ok": False, "message": "本地音色设计仅在本地部署模式下可用"}), 400
+        body = await request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"ok": False, "message": "请求格式有误"}), 400
+        description = str(body.get("voice_description") or "").strip()
+        parts = parse_speech(str(body.get("text") or ""), backend="local", allow_events=True)
+        if not 3 <= len(description) <= 300:
+            return jsonify({"ok": False, "message": "音色描述需为 3~300 字"}), 400
+        if not parts.display or not 2 <= len(parts.speech) <= 200:
+            return jsonify({"ok": False, "message": "请填写 2~200 字的有效试听台词"}), 400
+        seed = body.get("seed")
+        if seed in (None, "") or body.get("resample") is True:
+            seed = fresh_seed()
+        if type(seed) is not int or not 0 <= seed <= 2147483647:
+            return jsonify({"ok": False, "message": "种子需为 0~2147483647 的整数"}), 400
+        cfg = body.get("cfg_scale", 2.5)
+        if type(cfg) not in (int, float) or not 1.5 <= cfg <= 10:
+            return jsonify({"ok": False, "message": "描述引导强度需为 1.5~10"}), 400
+        sampling = {}
+        for key, limit in (("temperature", 5), ("top_k", 500), ("top_p", 1), ("repetition_penalty", 3)):
+            if key not in body:
+                continue
+            value = body[key]
+            if (type(value) not in (float, int) or not 0 < value <= limit
+                    or (key == "top_k" and type(value) is not int)):
+                return jsonify({"ok": False, "message": f"采样参数 {key} 超出范围"}), 400
+            sampling[key] = value
+
+        try:
+            await asyncio.wait_for(plugin._preview_lock.acquire(), timeout=0.1)
+        except asyncio.TimeoutError:
+            return jsonify({"ok": False, "message": "上一条试听还在生成中，请稍候"}), 409
+        began = False
+        try:
+            began = await plugin.begin_synth()
+            if not began:
+                return jsonify({"ok": False, "message": "本地服务未就绪，请先启动服务"}), 503
+            plugin.note_activity()
+            # None 会回退到 client.voice，空字符串才会省略请求中的 voice。
+            wav = await plugin.client.synth(
+                parts.speech, instructions=description, voice="", cfg_scale=cfg,
+                seed=seed, sampling=sampling, volume=1.0, lead_ms=0, pad_ms=0,
+            )
+            if not wav or not _is_wav(wav) or len(wav) > MAX_UPLOAD:
+                return jsonify({"ok": False, "message": "未获得有效的 WAV，请检查服务或缩短台词"}), 502
+            return jsonify({
+                "ok": True, "audio_b64": plugin.client.to_base64(wav), "mime": "audio/wav",
+                "seed": seed, "ref_text": parts.speech, "message": "试听已生成",
+            })
+        finally:
+            plugin._preview_lock.release()
+            if began:
+                plugin.end_synth()
+
+    async def cloud_design_preview():
+        """官方文字描述音色设计预览：只试听，不保存。"""
+        if not is_cloud():
+            return jsonify({"ok": False, "message": "只有云端模式可以使用官方音色设计"}), 400
+        if not live_cloud_key():
+            return jsonify({"ok": False, "message": "请先配置并保存 Breeze Blue API Key"}), 400
+        body = await request.get_json(silent=True) or {}
+        voice_description = str(body.get("voice_description") or "").strip()
+        text = str(body.get("text") or "").strip()
+        language_code = str(body.get("language_code") or "zh").strip().lower()
+        style = str(body.get("style") or "auto").strip().lower()
+        if not (3 <= len(voice_description) <= 500):
+            return jsonify({"ok": False, "message": "音色描述需在 3~500 个字符之间"}), 400
+        if not (3 <= len(text) <= 500):
+            return jsonify({"ok": False, "message": "试听台词需在 3~500 个字符之间"}), 400
+        if language_code not in DESIGN_LANGUAGES:
+            return jsonify({"ok": False, "message": "音色设计仅支持中文和英文"}), 400
+        if style not in DESIGN_STYLES:
+            return jsonify({"ok": False, "message": "音色设计风格无效"}), 400
+        raw_guidance = body.get("guidance_scale")
+        try:
+            guidance = float(raw_guidance) if raw_guidance not in (None, "") else DESIGN_STYLES[style]
+        except (TypeError, ValueError):
+            guidance = DESIGN_STYLES[style]
+        guidance = max(1.5, min(10.0, guidance))
+        try:
+            preview_count = int(body.get("preview_count", 3))
+        except (TypeError, ValueError):
+            preview_count = 3
+        preview_count = max(1, min(3, preview_count))
+
+        try:
+            await asyncio.wait_for(cloud_design_lock.acquire(), timeout=0.1)
+        except asyncio.TimeoutError:
+            return jsonify({"ok": False, "message": "上一条音色设计预览还在生成中，请稍候"}), 409
+        try:
+            previews = await plugin.client.create_design_preview(
+                voice_description=voice_description,
+                text=text,
+                language_code=language_code,
+                guidance_scale=guidance,
+                preview_count=preview_count,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"{tag()} 官方音色设计预览失败：{type(exc).__name__}: {exc}")
+            return jsonify({"ok": False, "message": f"官方音色设计预览失败：{exc}"}), 502
+        finally:
+            cloud_design_lock.release()
+        return jsonify({
+            "ok": True,
+            "previews": previews,
+            "message": f"已生成 {len(previews)} 条候选音色，点击卡片试听对比后可保存",
+        })
+
+    async def design_optimize_prompt():
+        """调用当前聊天模型润色音色描述，不消耗语音额度。"""
+        body = await request.get_json(silent=True) or {}
+        description = str(body.get("description") or "").strip()
+        language_code = str(body.get("language_code") or "zh").strip().lower()
+        if language_code not in DESIGN_LANGUAGES:
+            return jsonify({"ok": False, "message": "音色设计仅支持中文和英文"}), 400
+        if not description or len(description) > 300:
+            return jsonify({"ok": False, "message": "请先输入简短的音色关键词或描述"}), 400
+        provider_id = await _resolve_provider_id(plugin, None, allow_headless=True)
+        if not provider_id:
+            return jsonify({"ok": False, "message": "当前未检测到可用的聊天模型，无法自动润色描述"}), 400
+        system_prompt = (
+            "你是一位专业的 TTS 音色设计师。请在不改变用户核心意图的前提下，"
+            "将用户输入的简短音色想法润色扩写为一段 35~100 字的中文纯文本音色描述，"
+            "涵盖性别、年龄感、音色冷暖质感、语速节奏与情绪基调。"
+            "严禁输出引号、Markdown、标题、解释说明或具体的朗读台词，只输出最终的一段描述文字。"
+        )
+        if language_code == "en":
+            system_prompt = (
+                "Rewrite the user's voice idea in English for a TTS voice designer. "
+                "Preserve their intent and describe age, timbre, delivery and pace. "
+                "Return only the description, under 250 characters. No sample dialogue."
+            )
+        prompt = f"语言：{language_code}\n用户关键词或描述：{description}"
+        try:
+            response = await asyncio.wait_for(
+                plugin.context.llm_generate(
+                    chat_provider_id=provider_id,
+                    system_prompt=system_prompt,
+                    prompt=prompt,
+                ),
+                timeout=10.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"{tag()} 音色描述润色失败：{type(exc).__name__}")
+            return jsonify({"ok": False, "message": "描述润色失败，请稍后重试或手动填写"}), 502
+        text = str(getattr(response, "completion_text", "") or "")
+        text = clean_design_description(text)
+        if len(text) < 3:
+            return jsonify({"ok": False, "message": "模型没有返回有效的音色描述，请手动填写"}), 502
+        return jsonify({"ok": True, "description": text, "message": "描述已优化"})
+
     async def cloud_clone_preview():
         """官方参考录音克隆预览：生成临时音色，不保存。"""
         if not is_cloud():
@@ -586,8 +892,8 @@ def register_web_apis(plugin) -> None:
         remove_noise = bool(body.get("remove_noise", False))
         if not name or len(name) > 80:
             return jsonify({"ok": False, "message": "音色名称需要 1~80 个字符"}), 400
-        if len(language_code) != 2 or not language_code.isascii():
-            return jsonify({"ok": False, "message": "语言代码需要两位字母"}), 400
+        if language_code not in DESIGN_LANGUAGES:
+            return jsonify({"ok": False, "message": "参考音频请选择中文或英文"}), 400
         if audio_b64.startswith("data:"):
             audio_b64 = audio_b64.split(",", 1)[-1]
         try:
@@ -612,6 +918,16 @@ def register_web_apis(plugin) -> None:
             return jsonify({"ok": False, "message": f"官方克隆预览失败：{exc}"}), 502
         return jsonify({"ok": True, **data})
 
+    async def cloud_preview_audio():
+        if not is_cloud():
+            return jsonify({"ok": False, "message": "请切换为云端模式"}), 400
+        body = await request.get_json(silent=True) or {}
+        preview_id = str(body.get("preview_id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}",preview_id):
+            return jsonify({"ok": False, "message": "预览 ID 格式无效"}), 400
+        data = await plugin.client.preview_audio(preview_id)
+        return jsonify({"ok": bool(data.get("audio_b64")), **data})
+
     async def cloud_clone_save():
         """把试听满意的官方临时音色保存到账号。"""
         if not is_cloud():
@@ -620,8 +936,12 @@ def register_web_apis(plugin) -> None:
         preview_id = str(body.get("preview_id") or "").strip()
         name = str(body.get("name") or "").strip()
         language_code = str(body.get("language_code") or "zh").strip().lower()
-        if not preview_id or not name:
-            return jsonify({"ok": False, "message": "预览 ID 或音色名称为空"}), 400
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", preview_id):
+            return jsonify({"ok": False, "message": "预览 ID 格式无效"}), 400
+        if not name or len(name) > 80:
+            return jsonify({"ok": False, "message": "音色名称需要 1~80 个字符"}), 400
+        if language_code not in DESIGN_LANGUAGES:
+            return jsonify({"ok": False, "message": "语言代码只支持 zh / en"}), 400
         try:
             voice_id = await plugin.client.save_voice_preview(
                 preview_id=preview_id,
@@ -630,8 +950,11 @@ def register_web_apis(plugin) -> None:
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"{tag()} 保存官方音色失败：{type(exc).__name__}: {exc}")
-            return jsonify({"ok": False, "message": f"保存官方音色失败：{exc}"}), 502
-        cloud_voice_state["cache"].clear()
+            message = str(exc)
+            if "临时预览已过期" in message:
+                return jsonify({"ok": False, "expired": True, "message": message}), 400
+            return jsonify({"ok": False, "message": f"保存官方音色失败：{message}"}), 502
+        invalidate_library()
         return jsonify({
             "ok": True,
             "voice_id": voice_id,
@@ -671,17 +994,39 @@ def register_web_apis(plugin) -> None:
         })
 
     # ------------------------------------------------------------- 试听
+    async def event_catalog():
+        return jsonify({"groups": {g: _category(g) for g in _GROUPS}, "tags": LOCAL_EVENTS})
+
+    async def history():
+        body = await request.get_json(silent=True)
+        owner = scope(plugin)
+        if not isinstance(body, dict) or not owner or body.get("scope") != owner:
+            return jsonify({"ok": False, "message": "服务或账号已变更，请刷新页面"})
+        action = body.get("action")
+        if action not in ("save", "list", "delete", "clear", "audio", "mark", "attach"):
+            return jsonify({"ok": False, "message": "历史操作无效"})
+        try:
+            result = await asyncio.to_thread(operate, plugin.data_dir, owner, action, body)
+            return jsonify(result)
+        except (ValueError, TypeError, AttributeError, KeyError, OSError, OverflowError):
+            return jsonify({"ok": False, "message": "临时历史读写失败，请检查音频和存储空间"})
+
     async def preview():
         body = await request.get_json(silent=True) or {}
         text = str(body.get("text") or "").strip()
         if not text:
             return jsonify({"ok": False, "message": "先写点要读的内容"}), 400
+        if "\x00" in text or len(text) > 256:
+            return jsonify({"ok": False, "message": "含标签的文本最多 256 字"}), 400
+        plain, manual = event_layout(parse_speech(text, backend="local", allow_events=True).speech)
+        if len(manual) > 6:
+            return jsonify({"ok": False, "message": "最多插入 6 个声音事件"}), 400
         parts = parse_speech(text, backend=plugin.backend_name, allow_events=True)
         text = parts.speech
-        if not text:
+        if not text or not parts.display.strip():
             return jsonify({"ok": False, "message": "文本里只有声音标签，没有可朗读内容"}), 400
-        if len(text) > 60:
-            text = text[:60]
+        if len(plain.strip()) > 60:
+            return jsonify({"ok": False, "message": "试听文本最多 60 字，请缩短后重试"}), 400
         voice_id = str(body.get("voice_id") or "").strip() or None
         try:
             speed_mult = float(body.get("speed") or 1.0)
@@ -692,18 +1037,41 @@ def register_web_apis(plugin) -> None:
         speed = round((speed_mult - 1.0) * 100)
         pitch = max(-12, min(12, pitch))
 
-        # 语气：自定义指令优先，其次是页面选的风格预设，都没有才用插件当前设置
+        # 语气：自定义指令优先，其次是页面选的风格预设（含自动生成语气指令），都没有才用插件当前设置
         custom = str(body.get("custom_instruction") or "").strip()
         preset = str(body.get("style_preset") or "").strip()
+        report = {"source": "自定义" if custom else "文本指令" if parts.style and preset in ("", "auto")
+                  else "自动不可用，使用默认设置" if preset == "auto" else "风格预设" if preset else "插件设置"}
+        has_ev = parts.has_events
         if custom:
             instruction = custom
+        elif preset == "auto":
+            if parts.style:
+                instruction = parts.style
+            else:
+                source_text = text
+                text, instruction = await resolve_delivery(
+                    plugin,
+                    None,
+                    text,
+                    allow_headless=True,
+                    force_auto=True, report=report,
+                )
+                if (
+                    text != source_text
+                    and hasattr(plugin, "_has_orphan_tag")
+                    and plugin._has_orphan_tag(text)
+                ):
+                    text = source_text
+                    report["note"] = "已跳过孤立事件"
+                has_ev = has_speech_events(text)
         elif preset:
             instruction = plugin.style_instruction(preset)
         elif parts.style:
             instruction = parts.style
         else:
             instruction = plugin.custom_instruction or plugin.preset_instruction()
-        cfg = plugin.cfg_for(instruction, parts.has_events)
+        cfg = plugin.cfg_for(instruction, has_ev)
         seed_override = fresh_seed() if body.get("resample") else None
         try:
             # 统一走 synthesize()，试听也会登记 TTS 任务。
@@ -726,6 +1094,9 @@ def register_web_apis(plugin) -> None:
         return jsonify({
             "ok": True,
             "audio_b64": audio_b64,
+            "reading": {**report, "text": text, "tone": instruction,
+                        "events": event_layout(text)[1] if plugin.backend_name == "local" else [],
+                        "manual": bool(manual), "local": plugin.backend_name == "local"},
             "bytes": len(base64.b64decode(audio_b64)),
         })
 
@@ -769,6 +1140,7 @@ def register_web_apis(plugin) -> None:
         return jsonify({"ok": True, "message": f"已在默认浏览器打开：{url}"})
 
     add("status", status, ["GET"], "本地服务状态")
+    add("cloud_api_key", cloud_api_key, ["POST"], "保存云端 API Key")
     add("open_external", open_external, ["POST"], "打开官方音色页面")
     add("open_webui", open_webui, ["POST"], "用默认浏览器打开模型界面")
     add("start", start, ["POST"], "启动本地服务")
@@ -781,12 +1153,11 @@ def register_web_apis(plugin) -> None:
     add("voice_update", voice_update, ["POST"], "编辑音色描述和标签")
     add("cloud_clone_preview", cloud_clone_preview, ["POST"], "官方克隆预览")
     add("cloud_clone_save", cloud_clone_save, ["POST"], "保存官方克隆音色")
+    add("local_design_preview", local_design_preview, ["POST"], "本地音色设计预览")
+    add("cloud_preview_audio", cloud_preview_audio, ["POST"], "仅获取已有云端试听音频")
+    add("cloud_design_preview", cloud_design_preview, ["POST"], "官方音色设计预览")
+    add("design_optimize_prompt", design_optimize_prompt, ["POST"], "润色音色描述")
     add("voice_delete", voice_delete, ["POST"], "移除音色")
+    add("event_catalog", event_catalog, ["GET"], "声音事件表")
+    add("history", history, ["POST"], "临时历史")
     add("preview", preview, ["POST"], "试听合成")
-
-
-
-
-
-
-

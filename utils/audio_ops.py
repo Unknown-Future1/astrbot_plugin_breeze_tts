@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import struct
+from functools import lru_cache
 
 from astrbot.api import logger
 
@@ -116,11 +117,15 @@ def _build_wav(samples, sample_rate: int) -> bytes:
             struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32767)) for s in samples
         )
 
+    return _pcm16_header(len(pcm), sample_rate) + pcm
+
+
+def _pcm16_header(data_size: int, sample_rate: int) -> bytes:
+    """生成单声道 PCM16 的标准 WAV 头。"""
     channels = 1
     bits = 16
     byte_rate = sample_rate * channels * bits // 8
     block_align = channels * bits // 8
-    data_size = len(pcm)
 
     header = b"RIFF"
     header += struct.pack("<I", 36 + data_size)
@@ -130,7 +135,86 @@ def _build_wav(samples, sample_rate: int) -> bytes:
                           byte_rate, block_align, bits)
     header += b"data"
     header += struct.pack("<I", data_size)
-    return header + pcm
+    return header
+
+
+@lru_cache(maxsize=4)
+def _qq_noise(rate: int):
+    """按采样率缓存一秒可循环的粉红噪声，不随语音时长做 FFT。"""
+    white = np.random.default_rng(143).standard_normal(rate)
+    hz = np.fft.rfftfreq(rate, 1 / rate)
+    # 与试听 B 相同的频谱整形，抑制低频轰鸣和高频嘶声。
+    gain = np.minimum(1, hz / 100) ** 2 / np.sqrt(np.maximum(hz, 100))
+    gain /= 1 + (hz / 4500) ** 4
+    pink = np.fft.irfft(np.fft.rfft(white) * gain, n=rate)
+    pink *= (32768 * 10 ** (-60 / 20)) / np.sqrt(np.mean(pink ** 2))
+    fade = np.sin(np.linspace(0, np.pi / 2, round(rate * 0.012))) ** 2
+    return pink, fade
+
+
+def _qq_edge(noise, fade, frames: int) -> bytes:
+    """只在留白内渐入渐出，靠近人声的采样也回到零。"""
+    edge = np.resize(noise, frames) if frames > len(noise) else noise[:frames].copy()
+    edge[:len(fade)] *= fade
+    edge[-len(fade):] *= fade[::-1]
+    return np.rint(edge).astype("<i2").tobytes()
+
+
+def protect_qq_wav(wav: bytes, *, pink_noise: bool = True) -> bytes:
+    """补齐整条 QQ 语音的外侧留白，不改变人声和段间停顿。"""
+    # 只处理本模块输出的标准 44 字节头。其他格式保持原样。
+    if len(wav) <= 44 or len(wav) % 2:
+        return wav
+    rate = struct.unpack_from("<I", wav, 24)[0]
+    if not 8000 <= rate <= 192000:
+        return wav
+    if wav[:44] != _pcm16_header(len(wav) - 44, rate):
+        return wav
+
+    # 只计连续全零帧，避免把低音量的首字、气声和轻笑当作静音。
+    # 单个采样中的零字节向下取整，不会多算一帧。
+    pcm = wav[44:]
+    frames = len(pcm) // 2
+    lead = (len(pcm) - len(pcm.lstrip(b"\0"))) // 2
+    if lead == frames:
+        return wav
+    tail = (len(pcm) - len(pcm.rstrip(b"\0"))) // 2
+    span = frames - lead - tail
+    if span <= 2 * rate:
+        before, after = 550, 200
+    elif span <= 5 * rate:
+        before, after = 400, 150
+    else:
+        before, after = 300, 120
+    add_lead = max(0, (rate * before + 999) // 1000 - lead)
+    add_tail = max(0, (rate * after + 999) // 1000 - tail)
+    data_size = len(pcm) + 2 * (add_lead + add_tail)
+    if pink_noise and _HAS_NUMPY:
+        try:
+            noise, fade = _qq_noise(rate)
+            # 所有档位的开头都使用同一渐入片段，防止重复调用再次补长。
+            prefix = np.rint(noise[:len(fade)] * fade).astype("<i2").tobytes()
+            if pcm.startswith(prefix):
+                return wav
+            head = _qq_edge(noise, fade, lead + add_lead)
+            end = _qq_edge(noise[::-1], fade, tail + add_tail)
+            body = memoryview(pcm)[lead * 2:(frames - tail) * 2]
+            result = b"".join((_pcm16_header(data_size, rate), head, body, end))
+        except Exception:
+            logger.debug("[BreezeTTS] QQ 底噪生成失败，回退到纯静音保护", exc_info=True)
+        else:
+            logger.debug(
+                "[BreezeTTS] QQ 微弱底噪：首尾留白 %.0f / %.0f ms",
+                (lead + add_lead) * 1000 / rate, (tail + add_tail) * 1000 / rate,
+            )
+            return result
+    if not (add_lead or add_tail):
+        return wav
+    logger.debug(
+        "[BreezeTTS] QQ 语音保护：有效跨度 %.0f ms，首尾分别补齐 %.0f / %.0f ms",
+        span * 1000 / rate, add_lead * 1000 / rate, add_tail * 1000 / rate,
+    )
+    return b"".join((_pcm16_header(data_size, rate), bytes(add_lead * 2), pcm, bytes(add_tail * 2)))
 
 
 def adjust_volume(wav_bytes: bytes, volume: float) -> bytes | None:
@@ -245,8 +329,7 @@ def normalize_wav(wav_bytes: bytes, pad_ms: int = 80, lead_ms: int = 250) -> byt
         samples, sample_rate = _parse_wav(wav_bytes)
     except (ValueError, struct.error):
         return None
-    # 句首补静音：QQ 语音首次播放要下载/解码，播放器预热容易吃掉开头几个字，
-    # 留一段空白让缓冲消耗在静音上（重播时本来就没问题，说明内容一直是完整的）
+    # 通用首尾留白。QQ 发送前再按整条成品的有效跨度补足差额。
     if lead_ms > 0 and samples:
         samples[:0] = [0.0] * max(1, int(sample_rate * lead_ms / 1000))
     if pad_ms > 0 and samples:

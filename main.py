@@ -35,10 +35,13 @@ from astrbot.core.config import AstrBotConfig
 from astrbot.core.provider.entities import LLMResponse
 from astrbot.core.star.filter.command import GreedyStr
 
-from .delivery_director import resolve_delivery
+from .delivery_director import EventMemory, EventTurn, resolve_delivery
 from .sampling_profiles import resolve_sampling
 from .service.gpu_probe import GpuProbe
-from .speech_tags import has_speech_events, local_event_hint, parse_speech, parse_tts_input
+from .speech_tags import (
+    attach_events, event_layout, has_speech_events,
+    local_event_hint, parse_speech, parse_tts_input,
+)
 from .service.launcher import IS_WINDOWS, ServiceManager
 from .service.tts_jobs import TtsJobRegistry
 from .tts_api.breeze_api import BreezeTTSClient
@@ -184,12 +187,21 @@ def _normalize_tts_text(text: str) -> str:
     return "".join(out).strip().lstrip("。，,；;：:")
 
 
-def split_for_tts(text: str, max_chars: int = 30) -> list[str]:
-    """换行/空行/列表项都是硬边界；块内按句末、逗号切，绝不按字数硬切。"""
+def split_for_tts(text: str, max_chars: int = 30, *, min_chars: int = 0) -> list[str]:
+    """Measure only spoken text. Attach events after merging short phrases."""
     text = _normalize_tts_text(text)
     if not text:
         return []
+    plain, marks = event_layout(text)
+    if len(plain) <= min_chars or not plain.strip():
+        return [text]
+    pieces = _split_plain(plain, max_chars)
+    if len(pieces) <= 1:
+        return [text]
+    return attach_events(plain, pieces, marks)
 
+
+def _split_plain(text: str, max_chars: int) -> list[str]:
     blocks = [b.strip() for b in text.split("\n") if b.strip()]
     result: list[str] = []
 
@@ -379,6 +391,9 @@ class BreezeTTSPlugin(Star):
         self.cloud_timeout = _as_int(cloud_cfg.get("timeout", 90), 90, 5, 300)
 
         self.enable_auto_instruction = _as_bool(cfg.get("enable_auto_instruction", True), True)
+        self.auto_instruction_timeout = _as_float(cfg.get("auto_instruction_timeout", 4.0), 4.0, 2.0, 10.0)
+        self.event_mode = str(cfg.get("event_mode", "跟随语气"))
+        self.event_memory = EventMemory()
         self.llm_recognition = str(cfg.get("llm_recognition") or "").strip()
         self.style_preset = str(cfg.get("style_preset") or "normal").strip() or "normal"
         self.custom_instruction = str(cfg.get("custom_instruction") or "").strip()
@@ -481,7 +496,10 @@ class BreezeTTSPlugin(Star):
         # clone_tts 工具：总开关关闭时完全不注册
         if self.enable_tts:
             tool = BreezeTTSTool(plugin=self)
-            tags = local_event_hint()
+            suggest_events = self.event_mode != "关闭" and (
+                self.event_mode != "跟随语气" or (self.enable_auto_instruction and not self.custom_instruction)
+            )
+            tags = local_event_hint() if suggest_events else ""
             tool.description = (
                 "把文本转成语音发出去。当用户想听声音、让你说句话、或要求用语音回答时调用。"
                 f"text 是你要说的内容，长度需在 {self.min_length}~{self.max_total_chars} 字之间；"
@@ -490,10 +508,10 @@ class BreezeTTSPlugin(Star):
             if self.backend_name == "local" and tags:
                 tool.description += (
                     f"可用拟声事件：{tags}。"
-                    "只在语境自然时少量使用，不要连续堆叠；云端会自动忽略。"
+                    "仅在语境自然时选一个标签，中文和英文二选一，不要堆叠。"
                 )
             else:
-                tool.description += "云端模式不发送拟声事件标签。"
+                tool.description += "不要主动添加拟声事件标签。"
             self.context.add_llm_tools(tool)
 
         # 「服务控制」页的接口（选目录 / 起停服务）
@@ -525,6 +543,9 @@ class BreezeTTSPlugin(Star):
 
     async def initialize(self):
         """插件启用时：本地检查服务；云端只校验配置与 API。"""
+        if self.data_dir:
+            from .preview_history import cleanup_loop
+            self._history_task = asyncio.create_task(cleanup_loop(self.data_dir))
         self._last_use = time.time()
         if self.backend_name == "cloud":
             if not self.cloud_api_key:
@@ -724,6 +745,10 @@ class BreezeTTSPlugin(Star):
         return bool(self.service.health(timeout=0.5)[0])
 
     async def terminate(self):
+        task = getattr(self, "_history_task", None)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         self._cancel_idle_timers()
         if self._prewarm_task is not None and not self._prewarm_task.done():
             self._prewarm_task.cancel()
@@ -1042,7 +1067,7 @@ class BreezeTTSPlugin(Star):
         if not self.split_enabled:
             return False
         try:
-            segments = split_for_tts(text, self.split_max_chars)
+            segments = split_for_tts(text, self.split_max_chars, min_chars=self.split_min_chars)
         except Exception:  # noqa: BLE001
             return False
         for segment in segments:
@@ -1080,8 +1105,8 @@ class BreezeTTSPlugin(Star):
             resolved = self.sampling_for(seed_override)
             sampling, seed = resolved.params, resolved.seed
         segments = (
-            split_for_tts(text, self.split_max_chars)
-            if self.split_enabled and len(text) > self.split_min_chars
+            split_for_tts(text, self.split_max_chars, min_chars=self.split_min_chars)
+            if self.split_enabled
             else [text]
         )
         if len(segments) <= 1:
@@ -1170,6 +1195,10 @@ class BreezeTTSPlugin(Star):
         voice_id / speed_ratio / pitch_shift / cfg_scale 用于试听覆盖；
         所有真正合成语音的入口都应走这里，才能统一登记 TTS 任务。
         """
+        turn = None
+        if event is not None and self.backend_name == "local":
+            origin = str(getattr(event, "unified_msg_origin", "") or "")
+            turn = EventTurn(self.event_memory, origin)
         job = self.synth_jobs.start(self.backend_name, text)
         began = False
         wav = None
@@ -1196,10 +1225,13 @@ class BreezeTTSPlugin(Star):
             if override or event is None:
                 instruction = override
             else:
-                text, instruction = await resolve_delivery(self, event, text)
+                text, instruction = await resolve_delivery(self, event, text, turn=turn)
                 if text != source_text and self._has_orphan_tag(text):
                     logger.debug(f"{self._tag} 自动事件会产生孤儿段，已回退正文")
                     text = source_text
+                    if turn and turn.tag:
+                        turn.finish(False)
+                        turn.tag = ""
             logger.debug(
                 f"{self._tag} 语气指令：{instruction or '（无）'} | 文本：{text[:30]}"
             )
@@ -1220,7 +1252,7 @@ class BreezeTTSPlugin(Star):
                 pitch_shift=pitch_shift,
                 seed_override=job_seed,
             )
-            if not wav and cfg_fallback and cfg > 1.0:
+            if not wav and self.backend_name == "local" and cfg_fallback and cfg > 1.0:
                 # 带引导的请求在显卡繁忙时可能超时；同一任务内退回无引导重试。
                 logger.debug(f"{self._tag} 引导合成失败，改用不带引导的快速模式重试")
                 wav = await self.synth_wav(
@@ -1235,9 +1267,17 @@ class BreezeTTSPlugin(Star):
             if not wav:
                 self.synth_jobs.failed(job, "empty_audio")
                 return None
+            # 仅在 QQ 消息最终编码前处理一次。页面试听没有消息事件。
+            platform = getattr(event, "get_platform_name", None)
+            if callable(platform) and platform() in ("aiocqhttp", "qq_official"):
+                wav = audio_ops.protect_qq_wav(wav)
+            encoded = self.client.to_base64(wav)
             self.synth_jobs.done(job)
+            if turn:
+                turn.finish(True)
+                turn = None
             logger.debug(f"{self._tag} 合成任务 {job.job_id} 完成")
-            return self.client.to_base64(wav)
+            return encoded
         except asyncio.CancelledError:
             self.synth_jobs.failed(job, "cancelled")
             raise
@@ -1245,6 +1285,8 @@ class BreezeTTSPlugin(Star):
             self.synth_jobs.failed(job, type(exc).__name__)
             raise
         finally:
+            if turn:
+                turn.finish(False)
             if began:
                 self.end_synth()
 
@@ -1379,7 +1421,7 @@ class BreezeTTSPlugin(Star):
                     replaced = True
 
             logger.debug(f"{self._tag} 开始合成：{speech_text[:30]}")
-            audio_b64 = await self.synthesize(event, speech_text)
+            audio_b64 = await self.synthesize(event, speech_text, instruction_override=parts.style)
             if not audio_b64:
                 # 合成失败：只发原文，不补任何兜底文案。
                 logger.warning(f"{self._tag} 语音合成失败，本次只发原文")
@@ -1474,8 +1516,6 @@ class BreezeTTSTool(FunctionTool[AstrAgentContext]):
     description: str = (
         "把文本转成语音发出去。当用户想听声音、让你说句话、或要求用语音回答时调用。"
         "text 是你要说的内容；context_texts 是你希望的说话风格（可选）。"
-        "本地 Breeze 可少量使用拟声事件 (sigh)/(laugh)/[笑]/[叹气]；"
-        "不要连续堆叠，云端会自动忽略这些标签。"
     )
     parameters: dict = Field(
         default_factory=lambda: {
