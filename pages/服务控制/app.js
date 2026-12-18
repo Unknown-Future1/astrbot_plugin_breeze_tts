@@ -1256,6 +1256,73 @@ function setLocalCloneStatus(text) {
   if (node) node.textContent = text || "";
 }
 
+// Keep the original audio element for automatic playback and the mini player.
+function createResultPlayer(audio) {
+  const preview = audio.id === "preview-audio";
+  const card = document.createElement("div");
+  card.className = "result-player tool-row";
+  card.innerHTML = `
+    <small>${preview ? "合成试听" : "克隆试听"}</small>
+    <button type="button" class="ghost tiny">播放</button>
+    <div class="result-track">
+      <div class="candidate-wave" aria-hidden="true"></div>
+      <input type="range" min="0" max="1000" value="0" aria-label="试听进度" disabled>
+    </div>
+    <small class="result-time"></small>
+    <button type="button" class="ghost tiny">下载 WAV</button>`;
+  audio.after(card);
+  const [play, download] = card.querySelectorAll("button");
+  const wave = card.querySelector(".candidate-wave");
+  const seek = card.querySelector("input");
+  const time = card.querySelector(".result-time");
+  const sync = () => {
+    const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+    play.textContent = audio.paused || audio.ended ? "播放" : "暂停";
+    seek.disabled = !duration;
+    seek.value = duration ? Math.round(audio.currentTime / duration * 1000) : 0;
+    wave.style.setProperty("--played", seek.value / 10 + "%");
+    if (duration) time.textContent = duration.toFixed(1) + " 秒";
+    seek.setAttribute("aria-valuetext", audio.currentTime.toFixed(1) + " 秒，共 " + time.textContent);
+  };
+  for (const event of ["play","pause","ended","timeupdate","loadedmetadata","seeked"]) {
+    audio.addEventListener(event, sync);
+  }
+  play.onclick = () => {
+    if (!audio.paused) return audio.pause();
+    audio.play().catch(err => {
+      if (err.name !== "AbortError") toast("这条音频无法播放");
+    });
+  };
+  seek.oninput = () => {
+    if (Number.isFinite(audio.duration)) audio.currentTime = audio.duration * seek.valueAsNumber / 1000;
+    sync();
+  };
+  download.onclick = () => {
+    const link = document.createElement("a");
+    link.href = audio.src;
+    link.download = "breeze-" + (preview ? "preview" : "clone") + "-" + Date.now() + ".wav";
+    link.click();
+  };
+  new ResizeObserver(() => drawWave(wave)).observe(wave);
+  return card;
+}
+
+function showResultAudio(audio, result) {
+  const card = audio.parentElement.querySelector(".result-player") || createResultPlayer(audio);
+  const wave = card.querySelector(".candidate-wave");
+  wave.replaceChildren();
+  wave.peaks = result.peaks;
+  wave.style.setProperty("--played", "0%");
+  card.querySelector(".result-time").textContent = result.seconds ? result.seconds.toFixed(1) + " 秒" : "";
+  const seek = card.querySelector("input");
+  seek.disabled = true;
+  seek.value = 0;
+  audio.controls = false;
+  audio.hidden = false;
+  audio.src = "data:audio/wav;base64," + result.audio_b64;
+  drawWave(wave);
+}
+
 function resetLocalClonePlayer() {
   const audio = $("clone-preview-audio");
   if (!audio) return;
@@ -1324,12 +1391,12 @@ async function clonePreview() {
       toast(res.message || "预览生成失败");
       return;
     }
-    remember("clone",{name:$("clone-name").value},[{audio_b64:res.audio_b64}]);
+    if (!checkCandidate(res)) throw Error("克隆试听音频异常，请重新生成");
+    remember("clone",{name:$("clone-name").value},[{audio_b64:res.audio_b64, peaks:res.peaks, seconds:res.seconds}]);
     localClonePreviewReady = true;
     localClonePreviewSnapshot = refText;
     const audio = $("clone-preview-audio");
-    audio.hidden = false;
-    audio.src = `data:${res.mime || "audio/wav"};base64,${res.audio_b64}`;
+    showResultAudio(audio, res);
     audio.play().catch(() => {});
     if (save) {
       save.disabled = false;
@@ -1453,13 +1520,6 @@ function resetCloudClonePlayer() {
   }
 }
 
-function showCloudClonePlayer(audioB64) {
-  const audio = $("cloud-clone-audio");
-  if (!audio) return;
-  audio.src = `data:audio/wav;base64,${audioB64}`;
-  audio.hidden = false;
-}
-
 function previewCloudCloneSource() {
   const fileInput = $("cloud-clone-file");
   const file = fileInput.files && fileInput.files[0];
@@ -1469,6 +1529,7 @@ function previewCloudCloneSource() {
   cloudCloneSourceUrl = URL.createObjectURL(file);
   const audio = $("cloud-clone-audio");
   audio.hidden = false;
+  audio.controls = true;
   audio.src = cloudCloneSourceUrl;
   audio.play().catch(() => toast("这个音频无法播放"));
   setCloudCloneStatus("正在播放：原参考音频");
@@ -1518,14 +1579,14 @@ async function generateCloudClonePreview() {
       $("cloud-clone-save-btn").disabled = false;
       return;
     }
-    if (!res.audio_b64) {
+    if (!checkCandidate(cloudClonePreview)) {
       showMissingCloneAudio("预览已生成，暂未取得音频。可直接保存或仅获取试听。");
       $("cloud-clone-save-btn").disabled = false;
       $("cloud-clone-save-btn").textContent = "保存音色";
       return;
     }
-    remember("clone",{name:$("cloud-clone-name").value},[{audio_b64:res.audio_b64}]);
-    showCloudClonePlayer(res.audio_b64);
+    remember("clone",{name:$("cloud-clone-name").value},[{audio_b64:res.audio_b64, peaks:cloudClonePreview.peaks, seconds:cloudClonePreview.seconds}]);
+    showResultAudio($("cloud-clone-audio"), cloudClonePreview);
     $("cloud-clone-save-btn").disabled = false;
     $("cloud-clone-save-btn").textContent = "保存音色";
     setCloudCloneStatus("预览已生成，试听满意后点「保存音色」。");
@@ -1548,14 +1609,14 @@ async function fetchExistingAudio(preview, button, clone) {
     const data = await apiPost("cloud_preview_audio", {preview_id: preview.preview_id});
     if (!current()) return;
     if (!data.ok || !data.audio_b64) throw new Error(data.message || "试听音频仍不可用");
-    preview.audio_b64 = data.audio_b64;
-    preview.audio_unavailable = false;
+    const stats = candidateStats(data.audio_b64);
+    if (!stats) throw new Error("试听音频异常，已保留原候选");
+    Object.assign(preview, stats, {audio_b64:data.audio_b64, audio_unavailable:false});
     if (clone) {
-      remember("clone",{name:$("cloud-clone-name").value},[{audio_b64:data.audio_b64}]);
-      showCloudClonePlayer(data.audio_b64);
+      remember("clone",{name:$("cloud-clone-name").value},[{audio_b64:data.audio_b64, peaks:preview.peaks, seconds:preview.seconds}]);
+      showResultAudio($("cloud-clone-audio"), preview);
     } else if (owner) {
       const scope = owner;
-      const stats = candidateStats(data.audio_b64);
       pendingHistory = pendingHistory.then(() => historyCall("attach", {
         preview_id:preview.preview_id, audio_b64:data.audio_b64, ...stats
       }, scope)).catch(() => toast("已获取试听，但未能更新历史"));
@@ -1726,16 +1787,15 @@ async function preview(resample = false, sourceBtn = null) {
       toast(res.message || "合成失败");
       return;
     }
+    if (!checkCandidate(res)) throw Error("试听音频异常，请重新合成");
     showReading(res.reading);
-    remember("preview",meta,[{audio_b64:res.audio_b64}],scope);
+    remember("preview",meta,[{audio_b64:res.audio_b64, peaks:res.peaks, seconds:res.seconds}],scope);
     const audio = $("preview-audio");
-    audio.hidden = false;
-    $("download-hint").classList.add("show");
     if ($("mini-player-label")) {
       $("mini-player-label").textContent = `正在试听：${voice || "默认音色"}`;
     }
     miniPlayerDismissed = false;
-    audio.src = `data:audio/wav;base64,${res.audio_b64}`;
+    showResultAudio(audio, res);
     audio.play().catch(() => {});
     syncMiniPlayerDock();
   } catch (err) {
@@ -1759,6 +1819,7 @@ function previewLocalFile() {
   localCloneSourceUrl = URL.createObjectURL(file);
   const audio = $("clone-preview-audio");
   audio.hidden = false;
+  audio.controls = true;
   audio.src = localCloneSourceUrl;
   audio.play().catch(() => {});
   setLocalCloneStatus("正在播放：原参考音频");
@@ -1770,14 +1831,6 @@ function applyCloudVoiceTab() {
   document.querySelectorAll("[data-cloud-type]").forEach((btn) => {
     btn.classList.toggle("on", btn.dataset.cloudType === state.cloudVoiceType);
   });
-}
-
-function updateDownloadHint(st) {
-  const box = $("download-hint");
-  if (!box) return;
-  box.textContent = st.downloads_dir
-    ? `试听音频可下载（播放器「⋮」→ 下载），默认存到 ${st.downloads_dir}；浏览器若改过下载位置以浏览器为准`
-    : "试听音频可下载（播放器「⋮」→ 下载）";
 }
 
 function renderCloudKeyField(st) {
@@ -1815,7 +1868,6 @@ function renderCloudKeyField(st) {
 function renderCloudStatus(st) {
   renderCloudKeyField(st);
   applyCloudVoiceTab();
-  updateDownloadHint(st);
   $("cloud-api").textContent = st.api || "—";
   $("cloud-key-state").textContent = st.api_key_configured ? "API Key · 已配置" : "API Key · 未配置";
   const current = (st.config && st.config.voice_id) || "";
@@ -1884,25 +1936,64 @@ function renderCloudStatus(st) {
 
 /* ------------------------------------------------------------ 云端音色设计 */
 // 根据容器的实际像素宽度重采样，切换侧栏时保持波形线宽不变。
+// null 表示音频损坏。空统计表示不绘制波形，仍交给浏览器播放。
 function candidateStats(base64) {
-  const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+  if (typeof base64 !== "string" || !base64) return null;
+  let bytes;
+  try {
+    bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+  } catch { return null; }
   const view = new DataView(bytes.buffer);
-  const pcm = new Int16Array(bytes.buffer, 44);
-  const peaks = [];
-  const step = Math.max(1, Math.ceil(pcm.length / 512));
-  for (let i = 0; i < pcm.length; i += step) {
-    let peak = 0;
-    for (let j = i; j < Math.min(i + step, pcm.length); j++) peak = Math.max(peak, Math.abs(pcm[j]));
-    peaks.push(peak);
+  const u32 = offset => view.getUint32(offset, true);
+  const u16 = offset => view.getUint16(offset, true);
+  const tag = offset => String.fromCharCode(...bytes.subarray(offset, offset + 4));
+  if (bytes.length <= 44 || tag(0) !== "RIFF" || tag(8) !== "WAVE" ||
+      u32(4) + 8 > bytes.length || u32(4) < 37) return null;
+  // 仅为标准单声道 PCM16 计算波形，其他布局保留原音频。
+  if (tag(12) !== "fmt ") return ["LIST", "JUNK", "bext"].includes(tag(12)) ? {} : null;
+  const rate = u32(24), channels = u16(22), align = u16(32);
+  if (!rate || !channels || !align || u32(16) < 16 || u32(16) + 20 > u32(4) + 8) return null;
+  if (u32(16) !== 16) return {};
+  if (tag(36) !== "data") return ["LIST", "JUNK", "fact", "bext", "cue "].includes(tag(36)) ? {} : null;
+  const length = u32(40);
+  if (!length || length + 44 > u32(4) + 8) return null;
+  if (u16(20) !== 1) return {};
+  if (!u16(34) || align !== channels * Math.ceil(u16(34) / 8) || length % align) return null;
+  if (channels !== 1 || u16(34) !== 16) return {};
+  try {
+    const pcm = new Int16Array(bytes.buffer, 44, length / 2);
+    const peaks = [];
+    const step = Math.max(1, Math.ceil(pcm.length / 512));
+    for (let i = 0; i < pcm.length; i += step) {
+      let peak = 0;
+      for (let j = i; j < Math.min(i + step, pcm.length); j++) peak = Math.max(peak, Math.abs(pcm[j]));
+      peaks.push(peak);
+    }
+    const max = Math.max(1, ...peaks);
+    return { seconds: pcm.length / rate, peaks: peaks.map(p => p / max) };
+  } catch { return {}; }
+}
+
+function checkCandidate(item) {
+  const stats = candidateStats(item.audio_b64);
+  delete item.peaks;
+  delete item.seconds;
+  if (stats) {
+    Object.assign(item, stats);
+    item.audio_unavailable = false;
+    return true;
   }
-  const max = Math.max(1, ...peaks);
-  return { seconds: pcm.length / view.getUint32(24, true), peaks: peaks.map(p => p / max) };
+  delete item.audio_b64;
+  item.audio_unavailable = true;
+  return false;
 }
 
 function drawWave(wave) {
   const peaks = wave.peaks;
   const count = Math.max(1, Math.floor(wave.clientWidth / 4));
-  if (!peaks || count === wave.childElementCount) return;
+  if (!Array.isArray(peaks) || !peaks.length || peaks.length > 512 ||
+      !peaks.every(v => Number.isFinite(v) && v >= 0 && v <= 1) ||
+      count === wave.childElementCount) return;
   const bars = document.createDocumentFragment();
   for (let i = 0; i < count; i++) {
     const a = Math.floor(i * peaks.length / count);
@@ -1949,13 +2040,32 @@ function candidateContent(card, p, i, selected, locked, playing, local) {
   if (available) {
     const wave = card.querySelector(".candidate-wave");
     wave.peaks = p.peaks;
-    card.querySelector(".candidate-time").textContent = p.seconds ? p.seconds.toFixed(1) + "s" : "";
+    card.querySelector(".candidate-time").textContent = Number.isFinite(p.seconds) && p.seconds > 0 ? p.seconds.toFixed(1) + "s" : "";
   }
 }
 
 
 
 const updateCloudWaves = watchCandidates($("design-candidates"), $("design-audio"), () => state.designPlaying);
+function candidateTools(card, i, filename) {
+  card.insertAdjacentHTML("beforeend", `<div class="ld-tools">
+          <button class="ghost tiny" data-reuse>复用参数</button>
+          <button class="ghost tiny" data-redo="${i}">重新生成</button>
+          <a title="下载 WAV"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>WAV</a>
+        </div>`);
+  card.querySelector("a").download = filename + ".wav";
+}
+
+function reuseCloudDesign(p) {
+  $("design-language").value = p.language;
+  $("design-language").dispatchEvent(new Event("change"));
+  $("design-style").value = p.style || "auto";
+  $("design-description").value = p.params.voice_description;
+  $("design-text").value = p.params.text;
+  designCharCount();
+  designSetStatus("已复用该候选的描述、台词、语种和风格");
+}
+
 function designCharCount() {
   const desc = $("design-description");
   const text = $("design-text");
@@ -1978,6 +2088,12 @@ function designUpdateButtons() {
   if ($("design-generate-btn")) $("design-generate-btn").disabled = busy;
   if ($("design-optimize-btn")) $("design-optimize-btn").disabled = busy;
   if ($("design-regenerate-btn")) $("design-regenerate-btn").disabled = busy || !has;
+  $("design-candidates").querySelectorAll(".design-candidate").forEach(card => {
+    const p = state.designPreviews[Number(card.dataset.index)];
+    if (!p) return;
+    card.querySelector("[data-reuse]").disabled = state.designBusy || !p.params?.voice_description;
+    card.querySelector("[data-redo]").disabled = busy || state.designLocked.has(p.preview_id);
+  });
   if ($("design-save-btn")) {
     const { saved, expired } = state.designPreviews[state.designSelected] || {};
     $("design-save-btn").disabled = busy || state.designSelected < 0 || saved === true || Boolean(expired);
@@ -2006,13 +2122,13 @@ function designRenderCandidates() {
   box.innerHTML = "";
   list.forEach((preview, index) => {
     const locked = state.designLocked.has(preview.preview_id);
-    const unavailable = Boolean(preview.audio_unavailable) || !preview.audio_b64;
+    const unavailable = preview.audio_unavailable || !preview.audio_b64 ||
+      (!preview.peaks && !checkCandidate(preview));
     const card = document.createElement("div");
     card.className = "design-candidate" +
       (index === state.designSelected ? " selected" : "") +
       (locked ? " locked" : "");
     card.dataset.index = String(index);
-    if (!unavailable && !preview.peaks) Object.assign(preview, candidateStats(preview.audio_b64));
     candidateContent(card, preview, index, index === state.designSelected, locked, index === state.designPlaying, false);
     if (unavailable && !preview.expired && preview.preview_id) {
       const retry = document.createElement("button");
@@ -2027,6 +2143,11 @@ function designRenderCandidates() {
       card.querySelector(".design-lock").disabled = true;
       card.querySelector("small").textContent = "已过期，请重新生成";
     }
+    candidateTools(card, index, "breeze-cloud-" + (index + 1));
+    const download = card.querySelector("a");
+    if (unavailable) download.remove();
+    else download.href = "data:audio/wav;base64," + preview.audio_b64;
+    card.querySelector("[data-redo]").title = "按当前设置仅重新生成这一条，可能消耗云端额度";
     box.appendChild(card);
   });
   updateCloudWaves();
@@ -2091,11 +2212,21 @@ function designPlay(index) {
     if (err.name === "AbortError" || state.designPlaying !== index) return;
     state.designPlaying = -1;
     designUpdatePlayButtons();
+    if (err.name === "NotSupportedError" && state.designPreviews[index] === preview) {
+      preview.audio_unavailable = true;
+      delete preview.audio_b64;
+      delete preview.peaks;
+      delete preview.seconds;
+      designRenderCandidates();
+    }
     toast("这条候选音频无法播放");
   });
 }
 
-async function designGenerate(initial = true) {
+async function designGenerate(initial = true, single = null) {
+  if (state.designBusy) return;
+  const target = state.designPreviews[single];
+  if (single !== null && (!target || state.designLocked.has(target.preview_id))) return;
   if (!state.status || state.status.backend !== "cloud") {
     toast("音色设计当前只支持云端模式");
     return;
@@ -2118,7 +2249,7 @@ async function designGenerate(initial = true) {
   const desired = Math.max(1, Math.min(3, Number($("design-count").value) || 3));
   const language = $("design-language").value || "zh";
   const locked = state.designPreviews.filter(p => state.designLocked.has(p.preview_id));
-  const needed = desired - locked.length;
+  const needed = single === null ? desired - locked.length : 1;
   if (needed <= 0) {
     toast("全部候选都已锁定，先解除一条再重新生成");
     return;
@@ -2146,24 +2277,29 @@ async function designGenerate(initial = true) {
     const fresh = (res.previews || []).map(p => ({ ...p, language, style, params:{voice_description:description,text} }));
     if (!fresh.length) return designSetStatus("没有生成可用的候选，已保留上次结果");
     const combined = [];
-    const remaining = [...fresh];
-    for (const old of state.designPreviews) {
-      if (locked.includes(old)) combined.push(old);
-      else if (remaining.length) combined.push(remaining.shift());
+    if (target) {
+      if (state.designPreviews[single] !== target) return;
+      combined.push(...state.designPreviews);
+      combined[single] = fresh[0];
+    } else {
+      const remaining = [...fresh];
+      for (const old of state.designPreviews) {
+        if (locked.includes(old)) combined.push(old);
+        else if (remaining.length) combined.push(remaining.shift());
+      }
+      combined.push(...remaining);
     }
-    combined.push(...remaining);
     $("design-audio").pause();
     const previous = state.designPreviews[state.designSelected];
     state.designPreviews = combined;
-    state.designSelected = combined.indexOf(locked.includes(previous) ? previous : fresh[0]);
+    state.designSelected = single ?? combined.indexOf(locked.includes(previous) ? previous : fresh[0]);
     state.designPlaying = -1;
     designRenderCandidates();
     remember("design",{selected:state.designSelected,language,description,text,style},
       combined.map(p=>({...p,locked:state.designLocked.has(p.preview_id)})),scope);
     designSetStatus(
-      combined.length
-        ? `已生成 ${combined.length} 条候选音色，点击卡片试听对比后可保存`
-        : "没有生成可用的候选音色"
+      target ? `已重新生成候选 0${single + 1}，其余候选已保留`
+        : `已生成 ${combined.length} 条候选音色，点击卡片试听对比后可保存`
     );
     if (res.message) toast(res.message);
   } catch (err) {
@@ -2340,6 +2476,13 @@ function initDesignUI() {
   const candidates = $("design-candidates");
   if (candidates) {
     candidates.addEventListener("click", (e) => {
+      const tools = e.target.closest(".ld-tools");
+      if (tools) {
+        const index = Number(tools.parentElement.dataset.index);
+        if (e.target.closest("[data-reuse]")) reuseCloudDesign(state.designPreviews[index]);
+        if (e.target.closest("[data-redo]")) designGenerate(false, index);
+        return;
+      }
       const retry = e.target.closest("[data-fetch-preview]");
       if (retry) {
         const preview = state.designPreviews[Number(retry.dataset.fetchPreview)];
@@ -2537,11 +2680,7 @@ function initLocalDesign() {
         return;
       }
       candidateContent(card, p, i, p === selected, p.locked, playing === p, true);
-      card.insertAdjacentHTML("beforeend", `<div class="ld-tools">
-          <button class="ghost tiny" data-reuse>复用参数</button>
-          <button class="ghost tiny" data-redo="${i}">重新生成</button>
-          <a download="breeze-${p.seed}.wav" title="下载 WAV"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>WAV</a>
-        </div>`);
+      candidateTools(card, i, "breeze-" + p.seed);
       card.querySelector("a").href = src(p);
       card.onclick = e => {
         if (e.target.closest("button:not(.ld-select),a")) return;
@@ -2626,7 +2765,8 @@ function initLocalDesign() {
           const res = await post("local_design_preview", {
             ...params, seed: seed === "" ? null : (Number(seed) + (single !== undefined && old.baseSeed !== seed ? 0 : index)) % 2147483648,
           });
-          const next = { ...res, baseSeed: seed, ...candidateStats(res.audio_b64), params, lang: language };
+          const next = { ...res, baseSeed: seed, params, lang: language };
+          if (!checkCandidate(next)) throw new Error("试听音频异常，请重新生成");
           slots[index] = next;
           if (playing === old) { player.pause(); playing = null; }
           if (!selected || selected === old) selected = next;
@@ -2822,7 +2962,6 @@ function renderStatus(st) {
   $("fact-model").textContent = st.model_name
     ? `${st.model_name}${st.model_size ? `（${st.model_size}）` : ""}`
     : "没找到 .gguf";
-  updateDownloadHint(st);
 
   $("service-hint").textContent = st.healthy
     ? `服务在 ${st.api} 上正常响应`
@@ -3334,11 +3473,11 @@ function remember(kind, meta, items, scope = owner) {
   if (!scope) return;
   const snapshot = items.map(p => {
     const item = {...p};
-    if (p.audio_b64 && !p.peaks) {
-      try { Object.assign(item, candidateStats(p.audio_b64)); } catch (_) {}
-    }
+    if (item.audio_unavailable) delete item.audio_b64;
+    if (!item.peaks || !item.audio_b64) checkCandidate(item);
     return item;
-  });
+  }).filter(item => item.audio_b64 || (scope !== "local" && item.preview_id));
+  if (!snapshot.length) return;
   pendingHistory = pendingHistory.then(async () => {
     const data = await historyCall("save", {kind, meta, items:snapshot}, scope);
     $("hist-count").textContent = data.count || "";
@@ -3353,7 +3492,8 @@ function markHistory(preview) {
   }, scope)).catch(() => toast("历史状态更新失败"));
 }
 async function restoreRow(row) {
-  const m = row.meta;
+  const m = {...row.meta};
+  let selected = 0;
   if (row.kind === "preview") {
     if (owner === "local" && !state.status.healthy) return toast("请先启动本地服务");
     if (field.value !== field.defaultValue && field.value !== m.text && !confirm("用历史文本和设置替换当前试听内容？")) return;
@@ -3372,9 +3512,21 @@ async function restoreRow(row) {
   const scope = owner;
   const items = [];
   for (const [index,item] of row.items.entries()) {
-    const audio = item.available ? await historyCall("audio", {id:row.id,index}, scope) : {};
-    items.push({...item, audio_b64:audio.audio_b64});
+    const candidate = {...item};
+    if (item.available) {
+      try {
+        candidate.audio_b64 = (await historyCall("audio", {id:row.id,index}, scope)).audio_b64;
+      } catch {
+        if (scope !== owner) return;
+      }
+    }
+    if (checkCandidate(candidate) || (scope !== "local" && item.preview_id)) {
+      if (index === m.selected) selected = items.length;
+      items.push(candidate);
+    }
   }
+  if (!items.length) return toast("没有可恢复的候选音频");
+  m.selected = selected;
   if (scope !== owner || state.activeNav !== "history" || state.designBusy || !rows.some(r=>r.id===row.id)) return;
   if (owner === "local") {
     if (!localDesign.restore(items,m)) return;
@@ -3435,7 +3587,11 @@ function renderHistory() {
       if (!item.available) { element("small","暂无缓存音频",line); continue; }
       const audio = element("audio","",card);
       const src = async () => {
-        if (!audio.src) audio.src = "data:audio/wav;base64,"+(await historyCall("audio",{id:row.id,index})).audio_b64;
+        if (!audio.src) {
+          const {audio_b64} = await historyCall("audio",{id:row.id,index});
+          if (!candidateStats(audio_b64)) throw Error("缓存音频异常");
+          audio.src = "data:audio/wav;base64," + audio_b64;
+        }
         return audio.src;
       };
       const play = actionBtn(line,"播放",async () => {
@@ -3449,7 +3605,7 @@ function renderHistory() {
       audio.ontimeupdate = () => wave.style.setProperty("--played", (audio.duration ? audio.currentTime/audio.duration*100 : 0)+"%");
       wave.className = "candidate-wave";
       wave.peaks = item.peaks;
-      if (item.seconds) element("small",Number(item.seconds).toFixed(1)+" 秒",line);
+      if (Number.isFinite(item.seconds) && item.seconds > 0) element("small",Number(item.seconds).toFixed(1)+" 秒",line);
       actionBtn(line,"下载 WAV",async () => {
         const a = document.createElement("a");
         a.href = await src();
@@ -3688,7 +3844,6 @@ function resetCloudAccount() {
     audio.load();
   }
   $("preview-audio").hidden = true;
-  $("download-hint").classList.remove("show");
   syncMiniPlayerDock();
   invalidateCloudClone();
   setCloudCloneStatus("密钥已变更，请重新生成预览");

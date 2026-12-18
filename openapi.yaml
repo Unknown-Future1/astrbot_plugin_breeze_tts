@@ -1,0 +1,1428 @@
+openapi: 3.0.3
+info:
+  title: Breeze TTS 服务控制 API
+  version: 1.4.4
+  description: AstrBot 管理面板插件扩展接口，路径相对于面板源站。使用面板登录凭据，v1 也支持具有 plugin 权限的 AstrBot API Key（Authorization 头使用 ApiKey 方案），不能用
+    Breeze 密钥代替。操作前请检查后端，HTTP 200 仍需查看 ok、healthy 或 error 等业务字段。示例请勿填写真实凭据。
+servers:
+- url: /api/v1/plugins/extensions/astrbot_plugin_breeze_tts
+  description: AstrBot 4.30.3 扩展接口
+- url: /api/plug/astrbot_plugin_breeze_tts
+  description: 兼容入口
+security:
+- DashboardJWT: []
+- DashboardCookie: []
+tags:
+- name: 服务控制
+- name: 音色管理
+- name: 克隆与设计
+- name: 试听与历史
+paths:
+  /status:
+    get:
+      tags:
+      - 服务控制
+      operationId: status
+      summary: 查询服务状态
+      description: 读取本地或云端状态。历史操作需携带 history_scope。
+      parameters:
+      - name: check
+        in: query
+        schema:
+          type: string
+          enum:
+          - '1'
+          - '0'
+          description: 1 表示主动检查云端连接。
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+  /cloud_api_key:
+    post:
+      tags:
+      - 服务控制
+      operationId: cloud_api_key
+      summary: 保存云端 API Key
+      description: 写入云端配置并检查可用性。只返回掩码。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                api_key:
+                  type: string
+                  writeOnly: true
+                  minLength: 8
+                  description: 完整的 Breeze Blue 密钥，不含空白。请勿保存到示例。
+              required:
+              - api_key
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  healthy:
+                    type: boolean
+                  api_key_masked:
+                    type: string
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '500':
+          $ref: '#/components/responses/HTTP500'
+  /open_external:
+    post:
+      tags:
+      - 服务控制
+      operationId: open_external
+      summary: 打开官方音色页面
+      description: 在运行插件的主机上打开白名单中的官方地址。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url:
+                  type: string
+                  enum:
+                  - https://breezeblue.ai/zh/app/developer/api-keys
+                  - https://breezeblue.ai/zh/app/voice-clone
+                  - https://breezeblue.ai/zh/app/voice-library
+                  - https://breezeblue.ai/zh/app/voice-library?scope=my-voices
+                  - https://breezeblue.ai/zh/voice-library
+              required:
+              - url
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Result'
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '500':
+          $ref: '#/components/responses/HTTP500'
+  /open_webui:
+    post:
+      tags:
+      - 服务控制
+      operationId: open_webui
+      summary: 用默认浏览器打开模型界面
+      description: 在运行插件的主机上打开本地模型页面。
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Result'
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '500':
+          $ref: '#/components/responses/HTTP500'
+  /start:
+    post:
+      tags:
+      - 服务控制
+      operationId: start
+      summary: 启动本地服务
+      description: 本地启动模型，云端仅检查配置。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model:
+                  type: string
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  ready:
+                    type: boolean
+                  backend:
+                    type: string
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+  /stop:
+    post:
+      tags:
+      - 服务控制
+      operationId: stop
+      summary: 停止本地服务
+      description: 停止本地服务。
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  ready:
+                    type: boolean
+                  backend:
+                    type: string
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+  /restart:
+    post:
+      tags:
+      - 服务控制
+      operationId: restart
+      summary: 重启本地服务
+      description: 本地重启模型，云端无需启动进程。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model:
+                  type: string
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  ready:
+                    type: boolean
+                  backend:
+                    type: string
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+  /voice:
+    post:
+      tags:
+      - 音色管理
+      operationId: voice
+      summary: 切换音色
+      description: 切换当前后端的默认音色并保存配置。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                voice_id:
+                  type: string
+                source:
+                  type: string
+                  description: 保存或切换本地设计音色时设为 local_design。
+              required:
+              - voice_id
+            example:
+              voice_id: demo_voice
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  voice_id:
+                    type: string
+                  voice_name:
+                    type: string
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '500':
+          $ref: '#/components/responses/HTTP500'
+  /voices:
+    get:
+      tags:
+      - 音色管理
+      operationId: voices
+      summary: 音色库明细
+      description: 本地返回完整列表。分页、搜索及缓存控制参数用于云端。
+      parameters:
+      - name: page
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+      - name: page_size
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 5
+      - name: voice_type
+        in: query
+        schema:
+          type: string
+          enum:
+          - all
+          - personal
+          - default
+          default: all
+      - name: search
+        in: query
+        schema:
+          type: string
+      - name: next_page_token
+        in: query
+        schema:
+          type: string
+      - name: refresh
+        in: query
+        schema:
+          type: string
+          description: 1 跳过缓存
+      - name: changed
+        in: query
+        schema:
+          type: string
+          description: 1 使音色库缓存失效
+      - name: wait
+        in: query
+        schema:
+          type: string
+          description: 1 等待刷新完成
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  backend:
+                    type: string
+                  voices_dir:
+                    type: string
+                  voices:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Voice'
+                  page:
+                    type: integer
+                  page_size:
+                    type: integer
+                  has_more:
+                    type: boolean
+                  next_page_token:
+                    type: string
+                  error:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+  /voice_add:
+    post:
+      tags:
+      - 克隆与设计
+      operationId: voice_add
+      summary: 克隆音色（WAV）
+      description: 保存本地克隆或设计音色。source 为 local_design 时需提供 language，描述最多 300 字。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{1,64}$
+                ref_text:
+                  type: string
+                audio_b64:
+                  type: string
+                  format: byte
+                  description: Base64 编码的 WAV 音频，上传上限 5 MB。
+                description:
+                  type: string
+                source:
+                  type: string
+                  description: 保存或切换本地设计音色时设为 local_design。
+                language:
+                  type: string
+                  enum:
+                  - zh
+                  - en
+                tags:
+                  type: string
+                  maxLength: 200
+              required:
+              - name
+              - ref_text
+              - audio_b64
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  voice:
+                    $ref: '#/components/schemas/Voice'
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '409':
+          $ref: '#/components/responses/HTTP409'
+        '502':
+          $ref: '#/components/responses/HTTP502'
+  /voice_preview:
+    post:
+      tags:
+      - 克隆与设计
+      operationId: voice_preview
+      summary: 试听克隆效果
+      description: 本地临时克隆。verify_text 必须与参考音频原文不同。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ref_text:
+                  type: string
+                audio_b64:
+                  type: string
+                  format: byte
+                  description: Base64 编码的 WAV 音频，上传上限 5 MB。
+                verify_text:
+                  type: string
+                  minLength: 2
+                  maxLength: 200
+              required:
+              - ref_text
+              - audio_b64
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Audio'
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '409':
+          $ref: '#/components/responses/HTTP409'
+        '502':
+          $ref: '#/components/responses/HTTP502'
+        '503':
+          $ref: '#/components/responses/HTTP503'
+  /voice_update:
+    post:
+      tags:
+      - 音色管理
+      operationId: voice_update
+      summary: 编辑音色描述和标签
+      description: 仅本地。未填写的描述按空字符串处理。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                voice_id:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{1,64}$
+                description:
+                  type: string
+                  description: 最多 4096 个 UTF-8 字节。
+                metadata:
+                  $ref: '#/components/schemas/Metadata'
+              required:
+              - voice_id
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Result'
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+  /cloud_clone_preview:
+    post:
+      tags:
+      - 克隆与设计
+      operationId: cloud_clone_preview
+      summary: 官方克隆预览
+      description: 提交官方克隆预览，可能消耗额度。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 80
+                language_code:
+                  type: string
+                  enum:
+                  - zh
+                  - en
+                audio_b64:
+                  type: string
+                  format: byte
+                  description: Base64 编码的 WAV 音频，上传上限 5 MB。
+                remove_noise:
+                  type: boolean
+                  default: false
+              required:
+              - name
+              - audio_b64
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Audio'
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '502':
+          $ref: '#/components/responses/HTTP502'
+  /cloud_clone_save:
+    post:
+      tags:
+      - 克隆与设计
+      operationId: cloud_clone_save
+      summary: 保存官方克隆或设计音色
+      description: 将克隆或设计候选写入云端个人库。保存超时请先核对音色库。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 80
+                language_code:
+                  type: string
+                  enum:
+                  - zh
+                  - en
+                preview_id:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{1,200}$
+              required:
+              - name
+              - preview_id
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  voice_id:
+                    type: string
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '502':
+          $ref: '#/components/responses/HTTP502'
+  /local_design_preview:
+    post:
+      tags:
+      - 克隆与设计
+      operationId: local_design_preview
+      summary: 本地音色设计预览
+      description: 本地生成一个候选，不注册音色。resample 为 true 时忽略 seed。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                voice_description:
+                  type: string
+                  minLength: 3
+                  maxLength: 300
+                text:
+                  type: string
+                  minLength: 2
+                  maxLength: 200
+                seed:
+                  type: integer
+                  minimum: 0
+                  maximum: 2147483647
+                resample:
+                  type: boolean
+                cfg_scale:
+                  type: number
+                  minimum: 1.5
+                  maximum: 10
+                  default: 2.5
+                temperature:
+                  type: number
+                  minimum: 0
+                  maximum: 5
+                  exclusiveMinimum: true
+                top_k:
+                  type: integer
+                  minimum: 0
+                  maximum: 500
+                  exclusiveMinimum: true
+                top_p:
+                  type: number
+                  minimum: 0
+                  maximum: 1
+                  exclusiveMinimum: true
+                repetition_penalty:
+                  type: number
+                  minimum: 0
+                  maximum: 3
+                  exclusiveMinimum: true
+              required:
+              - voice_description
+              - text
+            example:
+              voice_description: 清晰柔和的青年男声，语速稍慢
+              text: 今天的风很轻。
+              cfg_scale: 2.5
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Audio'
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '409':
+          $ref: '#/components/responses/HTTP409'
+        '502':
+          $ref: '#/components/responses/HTTP502'
+        '503':
+          $ref: '#/components/responses/HTTP503'
+  /cloud_preview_audio:
+    post:
+      tags:
+      - 克隆与设计
+      operationId: cloud_preview_audio
+      summary: 仅获取已有云端试听音频
+      description: 只补取已有候选的音频，不重新生成。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                preview_id:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{1,200}$
+              required:
+              - preview_id
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Audio'
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+  /cloud_design_preview:
+    post:
+      tags:
+      - 克隆与设计
+      operationId: cloud_design_preview
+      summary: 官方音色设计预览
+      description: 向官方请求一至三个候选，可能消耗额度。保存请调用 cloud_clone_save。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                voice_description:
+                  type: string
+                  minLength: 3
+                  maxLength: 500
+                text:
+                  type: string
+                  minLength: 3
+                  maxLength: 500
+                language_code:
+                  type: string
+                  enum:
+                  - zh
+                  - en
+                style:
+                  type: string
+                  enum:
+                  - auto
+                  - expressive
+                  - creative
+                  - strong
+                  default: auto
+                guidance_scale:
+                  type: number
+                  minimum: 1.5
+                  maximum: 10
+                preview_count:
+                  type: integer
+                  minimum: 1
+                  maximum: 3
+                  default: 3
+              required:
+              - voice_description
+              - text
+            example:
+              voice_description: 温柔清澈的青年女声，尾音轻柔
+              text: 欢迎收听今天的节目。
+              language_code: zh
+              preview_count: 1
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  previews:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        preview_id:
+                          type: string
+                          pattern: ^[A-Za-z0-9_-]{1,200}$
+                        audio_b64:
+                          type: string
+                        trait:
+                          type: string
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '409':
+          $ref: '#/components/responses/HTTP409'
+        '502':
+          $ref: '#/components/responses/HTTP502'
+  /design_optimize_prompt:
+    post:
+      tags:
+      - 克隆与设计
+      operationId: design_optimize_prompt
+      summary: 润色音色描述
+      description: 调用已配置的语言模型润色描述，可能产生费用。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                description:
+                  type: string
+                  minLength: 1
+                  maxLength: 300
+                language_code:
+                  type: string
+                  enum:
+                  - zh
+                  - en
+              required:
+              - description
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  description:
+                    type: string
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '502':
+          $ref: '#/components/responses/HTTP502'
+  /voice_delete:
+    post:
+      tags:
+      - 音色管理
+      operationId: voice_delete
+      summary: 移除音色
+      description: 删除本地音色。云端请到官网管理。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{1,64}$
+              required:
+              - id
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Result'
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '500':
+          $ref: '#/components/responses/HTTP500'
+  /event_catalog:
+    get:
+      tags:
+      - 试听与历史
+      operationId: event_catalog
+      summary: 声音事件表
+      description: 读取本地事件分组和可用标签。
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  groups:
+                    type: object
+                  tags:
+                    type: array
+                    items:
+                      type: string
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+  /history:
+    post:
+      tags:
+      - 试听与历史
+      operationId: history
+      summary: 临时历史
+      description: 按后端和账号隔离。list 列表，save 写入候选，audio 读取指定下标，attach 补音频，mark 标记保存或过期，delete 删除一条，clear 清空当前范围。失败也可能返回 HTTP
+        200 和 ok=false。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scope:
+                  type: string
+                  description: 取自 GET /status 返回的 history_scope。
+                action:
+                  type: string
+                  enum:
+                  - list
+                  - save
+                  - audio
+                  - attach
+                  - mark
+                  - delete
+                  - clear
+                kind:
+                  type: string
+                  enum:
+                  - preview
+                  - clone
+                  - design
+                id:
+                  type: string
+                index:
+                  type: integer
+                  minimum: 0
+                preview_id:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{1,200}$
+                expired:
+                  type: boolean
+                meta:
+                  type: object
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/HistoryItem'
+                  minItems: 1
+                  maxItems: 3
+                audio_b64:
+                  type: string
+                  format: byte
+              required:
+              - scope
+              - action
+              oneOf:
+              - properties:
+                  action:
+                    type: string
+                    enum:
+                    - list
+                required:
+                - action
+              - properties:
+                  action:
+                    type: string
+                    enum:
+                    - save
+                required:
+                - action
+                - items
+                - kind
+              - properties:
+                  action:
+                    type: string
+                    enum:
+                    - audio
+                required:
+                - action
+                - id
+                - index
+              - properties:
+                  action:
+                    type: string
+                    enum:
+                    - mark
+                required:
+                - action
+                - preview_id
+              - properties:
+                  action:
+                    type: string
+                    enum:
+                    - attach
+                required:
+                - action
+                - preview_id
+                - audio_b64
+              - properties:
+                  action:
+                    type: string
+                    enum:
+                    - delete
+                required:
+                - action
+                - id
+              - properties:
+                  action:
+                    type: string
+                    enum:
+                    - clear
+                required:
+                - action
+            example:
+              scope: local
+              action: list
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  count:
+                    type: integer
+                  rows:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        kind:
+                          type: string
+                        meta:
+                          type: object
+                        items:
+                          type: array
+                          items:
+                            $ref: '#/components/schemas/HistoryItem'
+                  id:
+                    type: string
+                  audio_b64:
+                    type: string
+              example:
+                ok: true
+                count: 0
+                rows: []
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+  /preview:
+    post:
+      tags:
+      - 试听与历史
+      operationId: preview
+      summary: 试听合成
+      description: 当前后端合成试听，云端可能计费。返回 Base64 音频和本次朗读信息，不发送 QQ 消息。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                  description: 去除事件后正文最多 60 字，最多 6 个事件。
+                  example: 今天过得怎么样？
+                voice_id:
+                  type: string
+                speed:
+                  type: number
+                  minimum: 0.5
+                  maximum: 2
+                pitch:
+                  type: integer
+                  minimum: -12
+                  maximum: 12
+                custom_instruction:
+                  type: string
+                style_preset:
+                  type: string
+                  enum:
+                  - auto
+                  - normal
+                  - gentle
+                  - whisper
+                resample:
+                  type: boolean
+              required:
+              - text
+            example:
+              text: 晚安，明天见。
+              speed: 1
+              pitch: 0
+              style_preset: gentle
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  audio_b64:
+                    type: string
+                    format: byte
+                    description: WAV 音频的 Base64 字符串。
+                  bytes:
+                    type: integer
+                  reading:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                      tone:
+                        type: string
+                      source:
+                        type: string
+                      manual:
+                        type: boolean
+                      local:
+                        type: boolean
+                      events:
+                        type: array
+                        items:
+                          type: array
+                          items: {}
+                      note:
+                        type: string
+        '400':
+          $ref: '#/components/responses/HTTP400'
+        '401':
+          $ref: '#/components/responses/HTTP401'
+        '403':
+          $ref: '#/components/responses/HTTP403'
+        '500':
+          $ref: '#/components/responses/HTTP500'
+        '504':
+          $ref: '#/components/responses/HTTP504'
+components:
+  securitySchemes:
+    DashboardJWT:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    DashboardCookie:
+      type: apiKey
+      in: cookie
+      name: astrbot_dashboard_jwt
+  schemas:
+    Result:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+    Error:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+        expired:
+          type: boolean
+    Audio:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+        audio_b64:
+          type: string
+          format: byte
+        mime:
+          type: string
+        preview_id:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{1,200}$
+        seed:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+        ref_text:
+          type: string
+    Voice:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        metadata:
+          type: object
+        origin:
+          type: string
+        language:
+          type: string
+    Metadata:
+      type: object
+      properties:
+        gender:
+          type: string
+          enum:
+          - female
+          - male
+          - neutral
+        age:
+          type: string
+          enum:
+          - child
+          - teen
+          - young
+          - adult
+          - elder
+        language:
+          type: string
+          enum:
+          - zh
+          - en
+        use_case:
+          type: string
+          enum:
+          - chat
+          - narration
+          - character
+        tags:
+          type: string
+    Status:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+        backend:
+          type: string
+          enum:
+          - local
+          - cloud
+        healthy:
+          type: boolean
+        service_running:
+          type: boolean
+        connection_state:
+          type: string
+        api:
+          type: string
+        port:
+          type: integer
+        model_dir:
+          type: string
+        model_name:
+          type: string
+        webui:
+          type: string
+        voice_id:
+          type: string
+        voice_name:
+          type: string
+        api_key_configured:
+          type: boolean
+        api_key_masked:
+          type: string
+        history_scope:
+          type: string
+        voices:
+          type: array
+          items:
+            type: string
+        presets:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              label:
+                type: string
+        config:
+          type: object
+          properties:
+            voice_id:
+              type: string
+        defaults:
+          type: object
+        synth_jobs:
+          type: array
+          items:
+            type: object
+        downloads_dir:
+          type: string
+        cloud_voice_library_url:
+          type: string
+        cloud_clone_url:
+          type: string
+    HistoryItem:
+      type: object
+      properties:
+        audio_b64:
+          type: string
+          format: byte
+        preview_id:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{1,200}$
+        seed:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+        ref_text:
+          type: string
+        language:
+          type: string
+        style:
+          type: string
+        locked:
+          type: boolean
+        saved:
+          type: boolean
+        expired:
+          type: boolean
+  responses:
+    HTTP401:
+      description: 管理面板未授权
+      content:
+        application/json:
+          schema:
+            type: object
+    HTTP403:
+      description: 访问受限
+      content:
+        application/json:
+          schema:
+            type: object
+    HTTP400:
+      description: 输入无效或当前后端不支持
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    HTTP500:
+      description: 插件操作失败
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    HTTP409:
+      description: 资源冲突或服务繁忙
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    HTTP502:
+      description: 上游服务错误
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    HTTP503:
+      description: 服务不可用
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    HTTP504:
+      description: 等待超时
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'

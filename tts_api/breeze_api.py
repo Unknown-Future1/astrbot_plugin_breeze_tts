@@ -35,7 +35,7 @@ class BreezeTTSClient:
         api_base: str = "",
         voice: str = "",
         cfg_scale: float = 2.0,
-        timeout: int = 90,
+        timeout: int = 60,
         volume: float = 1.0,
     ) -> None:
         # 留空表示「还没确定」，等 initialize 里自动探测

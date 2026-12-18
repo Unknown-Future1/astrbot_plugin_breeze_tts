@@ -4,6 +4,8 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
+import struct
 import os
 from pathlib import Path
 import re
@@ -87,6 +89,55 @@ def _items(items):
     return result
 
 
+def _audio(encoded):
+    """Reject broken WAVs without requiring the waveform renderer's PCM16 format."""
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_BYTES + 2) // 3):
+        return None
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return None
+    if not 44 < len(data) <= MAX_BYTES or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return None
+    end = int.from_bytes(data[4:8], "little") + 8
+    if not 44 < end <= len(data):
+        return None
+    if data[12:16] != b"fmt ":
+        return data if data[12:16] in (b"LIST", b"JUNK", b"bext") else None
+    size, fmt, channels, rate, _, align, bits = struct.unpack_from("<IHHIIHH", data, 16)
+    if not rate or not channels or not align or not 16 <= size <= end - 20:
+        return None
+    if size == 16 and data[36:40] != b"data":
+        return data if data[36:40] in (b"LIST", b"JUNK", b"fact", b"bext", b"cue ") else None
+    if size == 16:
+        length = int.from_bytes(data[40:44], "little")
+        if not length or length + 44 > end:
+            return None
+        if fmt == 1 and (not bits or align != channels * ((bits + 7) // 8) or length % align):
+            return None
+    return data
+
+
+def _valid_row(row):
+    try:
+        return (
+            isinstance(row["owner"], str)
+            and isinstance(row["id"], str)
+            and row["kind"] in ("preview", "clone", "design")
+            and isinstance(row["meta"], dict)
+            and math.isfinite(row["time"])
+            and isinstance(row["items"], list)
+            and 1 <= len(row["items"]) <= 3
+            and all(
+                isinstance(it, dict)
+                and ("file" not in it or re.fullmatch("[a-f0-9]{64}", it["file"]))
+                for it in row["items"]
+            )
+        )
+    except (KeyError, TypeError, OverflowError):
+        return False
+
+
 def _hashes(row):
     return {it["file"] for it in row["items"] if it.get("file")}
 
@@ -112,21 +163,26 @@ def operate(directory, owner, action, body):
             original = json.loads(index.read_text("utf8")) if index.exists() else []
             if not isinstance(original, list):
                 raise ValueError()
-            for row in original:
-                if (
-                    not isinstance(row["owner"], str)
-                    or not isinstance(row["id"], str)
-                    or row["kind"] not in ("preview", "clone", "design")
-                    or not isinstance(row["meta"], dict)
-                    or not isinstance(row["time"], (float, int))
-                    or not isinstance(row["items"], list)
-                    or not all(re.fullmatch("[a-f0-9]{64}", k) for k in _hashes(row))
-                ):
-                    raise ValueError()
-        except (ValueError, KeyError, TypeError, AttributeError):
-            logger.warning("临时历史索引损坏，已重建")
-            original = None
-        rows = [r for r in original or [] if now - r["time"] < TTL]
+        except ValueError:
+            logger.warning("临时历史索引无法读取，保留原文件")
+            return {"ok": False, "message": "历史索引无法读取", "count": 0, "rows": []}
+        # Preserve unreadable rows and their files; only expire known records.
+        valid, skipped = [], []
+        for row in original:
+            (valid if _valid_row(row) else skipped).append(row)
+        rows = [r for r in valid if now - r["time"] < TTL]
+
+        def cached(key):
+            if not key:
+                return None
+            path = folder / (key + ".wav")
+            try:
+                if path.stat().st_size > MAX_BYTES:
+                    return None
+                data = path.read_bytes()
+            except OSError:
+                return None
+            return data if hashlib.sha256(owner.encode() + data).hexdigest() == key else None
 
         def select():
             return next(
@@ -145,15 +201,11 @@ def operate(directory, owner, action, body):
                 for it in r["items"]
                 if it.get("preview_id")
                 and it["preview_id"] == body.get("preview_id")
-                and not it.get("file")
+                and cached(it.get("file")) is None
             ]
             if matches:
-                data = base64.b64decode(body["audio_b64"], validate=True)
-                if (
-                    len(data) > MAX_BYTES
-                    or data[:4] != b"RIFF"
-                    or data[8:12] != b"WAVE"
-                ):
+                data = _audio(body.get("audio_b64"))
+                if not data:
                     raise ValueError()
                 digest = hashlib.sha256(owner.encode() + data).hexdigest()
                 write(folder / (digest + ".wav"), data)
@@ -161,6 +213,7 @@ def operate(directory, owner, action, body):
                 for it in matches:
                     it["file"] = digest
                     for key in ("seconds", "peaks"):
+                        it.pop(key, None)
                         if key in stats:
                             it[key] = stats[key]
         elif action == "save":
@@ -192,22 +245,30 @@ def operate(directory, owner, action, body):
             if len(json.dumps([items, meta], allow_nan=False)) > 65536:
                 raise ValueError()
             files = {}
-            for src, item in zip(body["items"], items):
-                if not src.get("audio_b64"):
-                    if not item.get("preview_id"):
-                        raise ValueError()
+            accepted = []
+            selected = meta.get("selected")
+            for i, (src, item) in enumerate(zip(body["items"], items)):
+                data = _audio(src.get("audio_b64"))
+                if not data and not item.get("preview_id"):
                     continue
-                data = base64.b64decode(src["audio_b64"], validate=True)
-                if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-                    raise ValueError()
+                if i == selected:
+                    meta["selected"] = len(accepted)
+                accepted.append(item)
+                if not data:
+                    item.pop("peaks", None)
+                    item.pop("seconds", None)
+                    continue
                 digest = hashlib.sha256(owner.encode() + data).hexdigest()
                 files[digest] = data
                 item["file"] = digest
+            items = accepted
+            if not items:
+                return {"ok": False, "message": "没有可缓存的有效音频"}
             if sum(map(len, files.values())) > MAX_BYTES:
                 raise ValueError()
             for digest, data in files.items():
                 path = folder / (digest + ".wav")
-                if not path.exists():
+                if cached(digest) is None:
                     write(path, data)
             key = uuid.uuid4().hex
             rows.insert(
@@ -228,9 +289,10 @@ def operate(directory, owner, action, body):
             key = target["items"][i].get("file")
             if not key:
                 return {"ok": False, "message": "未缓存该音频"}
-            response["audio_b64"] = base64.b64encode(
-                (folder / (key + ".wav")).read_bytes()
-            ).decode()
+            data = cached(key)
+            if data is None:
+                return {"ok": False, "message": "缓存音频损坏或缺失"}
+            response["audio_b64"] = base64.b64encode(data).decode()
         elif action == "mark":
             for r in rows:
                 if r["owner"] != owner:
@@ -250,19 +312,18 @@ def operate(directory, owner, action, body):
                 continue
             extra = _hashes(r) - used
             paths = [folder / (h + ".wav") for h in extra]
-            if not all(path.is_file() for path in paths):
-                continue
-            size += sum(path.stat().st_size for path in paths)
+            size += sum(path.stat().st_size for path in paths if path.is_file())
             if size > MAX_BYTES:
                 break
             used.update(extra)
             kept.append(r)
             counts[group] = counts.get(group, 0) + 1
-        if action in ("save", "mark", "attach") or original != kept:
-            write(index, json.dumps(kept, ensure_ascii=False).encode())
-        for path in folder.glob("*.wav"):
-            if re.fullmatch("[a-f0-9]{64}", path.stem) and path.stem not in used:
-                path.unlink(missing_ok=True)
+        if action in ("save", "mark", "attach") or valid != kept:
+            write(index, json.dumps(kept + skipped, ensure_ascii=False).encode())
+        if not skipped:
+            for path in folder.glob("*.wav"):
+                if re.fullmatch("[a-f0-9]{64}", path.stem) and path.stem not in used:
+                    path.unlink(missing_ok=True)
         response["count"] = counts.get(owner, 0)
         if action == "list":
             response["rows"] = [
@@ -274,7 +335,7 @@ def operate(directory, owner, action, body):
                     items=[
                         {
                             **{k: v for k, v in it.items() if k != "file"},
-                            "available": "file" in it,
+                            "available": "file" in it and (folder / (it["file"] + ".wav")).is_file(),
                         }
                         for it in r["items"]
                     ],

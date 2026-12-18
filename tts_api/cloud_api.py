@@ -14,6 +14,9 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import base64
+import json
+import math
+from email.utils import parsedate_to_datetime
 import re
 import time
 from urllib.parse import quote
@@ -95,7 +98,7 @@ class BreezeCloudClient:
         guidance_scale: float = 4.0,
         speed: float = 1.0,
         volume: float = 1.0,
-        timeout: int = 90,
+        timeout: int = 60,
     ) -> None:
         self.api_base = self._normalize_base(base_url)
         self.api_key = (api_key or "").strip()
@@ -103,13 +106,15 @@ class BreezeCloudClient:
         self.guidance_scale = max(1.0, min(float(guidance_scale or 1.0), 10.0))
         self.speed = max(0.5, min(float(speed or 1.0), 2.0))
         self.volume = max(0.01, min(float(volume or 1.0), 2.0))
-        self.timeout = max(5, min(int(timeout or 90), 300))
+        self.timeout = max(5, min(int(timeout or 60), 300))
         self._health_ok_until = 0.0
         self._health_fail_until = 0.0
         self._query_pool = _Pool(3)
         self._business_pool = _Pool(5)
         self._downloads = asyncio.Semaphore(2)
         self._account = 0
+        self._cool_until = 0.0
+        self._fail_count = 0
         self._flights = {}
         self._names = {}
         self._probe_failures = 0
@@ -162,6 +167,8 @@ class BreezeCloudClient:
     def replace_api_key(self, key: str) -> None:
         self.api_key = key
         self._account += 1
+        self._cool_until = 0.0
+        self._fail_count = 0
         self._names.clear()
         self._probe_failures = 0
         self.connection_state = "unknown" if key else "config"
@@ -658,6 +665,50 @@ class BreezeCloudClient:
             "use_speaker_boost": False,
         }
 
+    def cooldown_left(self):
+        return max(0, math.ceil(self._cool_until - time.monotonic()))
+
+    def _failed_request(self, account, retry=None):
+        if account != self._account:
+            return
+        self._fail_count += 1
+        if retry is not None or self._fail_count >= 2:
+            self._cool_until = time.monotonic() + (retry if retry is not None else 15)
+            self._fail_count = 0
+
+    @staticmethod
+    def _retry_seconds(value):
+        try:
+            if value and value.isdecimal():
+                return min(86400, int(value))
+            if value:
+                return min(86400, max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time())))
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+        return 30
+
+    @staticmethod
+    def _error_kind(raw):
+        # 只输出已知分类，不记录上游任意字段（可能含密钥、账号或朗读正文）。
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            return "unknown"
+        if not isinstance(data, dict):
+            return "unknown"
+        fields = [data, data.get("detail"), data.get("error")]
+        for field in fields:
+            if not isinstance(field, dict):
+                continue
+            for key in ("code", "status", "type", "error_code"):
+                code = str(field.get(key, "")).lower()
+                if code in {"rate_limit_exceeded", "too_many_requests", "rate_limited",
+                            "concurrency_limit_exceeded", "concurrent_limit_exceeded",
+                            "too_many_concurrent_requests", "queue_full", "quota_exceeded",
+                            "insufficient_balance", "server_busy", "system_busy"}:
+                    return code
+        return "unknown"
+
     async def synth(
         self,
         text: str,
@@ -668,7 +719,13 @@ class BreezeCloudClient:
         voice: str | None = None,
         pad_ms: int = 80,
         lead_ms: int = 250,
+        trace: str = "-",
     ) -> bytes | None:
+        if self.cooldown_left():
+            logger.debug(f"[BreezeTTS][cloud] {trace} 仍在冷却，跳过提交")
+            return None
+        account = self._account
+        started = time.monotonic()
         text = (text or "").strip()
         if not text:
             return None
@@ -705,6 +762,8 @@ class BreezeCloudClient:
             ) as resp:
                 if resp.status == 200:
                     raw = await resp.read()
+                    if account == self._account:
+                        self._fail_count = 0
                     if not raw:
                         logger.warning("[BreezeTTS][cloud] 云端返回空音频")
                         return None
@@ -718,31 +777,34 @@ class BreezeCloudClient:
                         if shifted is not None:
                             wav = shifted
                     return wav
-                await resp.text()
-                message = http_error_message(resp.status)
+                retry = None
+                if resp.status == 429:
+                    retry = self._retry_seconds(resp.headers.get("Retry-After"))
+                    self._failed_request(account, retry)
+                elif resp.status >= 500:
+                    self._failed_request(account)
+                elif account == self._account:
+                    self._fail_count = 0
+                raw = await resp.content.read(8192)
                 logger.error(
-                    "[BreezeTTS][cloud] 云端合成失败 HTTP %s：%s",
-                    resp.status,
-                    message,
+                    f"[BreezeTTS][cloud] {trace} HTTP {resp.status} "
+                    f"{http_error_message(resp.status)} code={self._error_kind(raw)} "
+                    f"耗时 {time.monotonic()-started:.2f}s 冷却 {self.cooldown_left()}s"
                 )
-                return None
-        except asyncio.TimeoutError:
-            logger.error("[BreezeTTS][cloud] 云端请求超时（%ss）", self.timeout)
-            return None
+        except asyncio.TimeoutError as exc:
+            kind = type(exc).__name__
+            phase = {"ConnectionTimeoutError": "连接超时", "SocketTimeoutError": "读取超时",
+                     "ServerTimeoutError": "连接或读取超时"}.get(kind, "请求总超时")
+            self._failed_request(account)
+            logger.error(f"[BreezeTTS][cloud] {trace} {phase}，耗时 {time.monotonic()-started:.2f}s "
+                         f"冷却 {self.cooldown_left()}s")
         except aiohttp.ClientError as exc:
-            logger.error(
-                "[BreezeTTS][cloud] 云端网络错误：%s: %s",
-                type(exc).__name__,
-                exc,
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "[BreezeTTS][cloud] 云端请求异常：%s: %s",
-                type(exc).__name__,
-                exc,
-            )
-            return None
+            self._failed_request(account)
+            logger.error(f"[BreezeTTS][cloud] {trace} 网络异常 {type(exc).__name__} "
+                         f"耗时 {time.monotonic()-started:.2f}s 冷却 {self.cooldown_left()}s")
+        except Exception as exc:
+            logger.error(f"[BreezeTTS][cloud] {trace} 合成异常 {type(exc).__name__}")
+        return None
 
     @staticmethod
     def _is_wav(raw: bytes) -> bool:

@@ -278,11 +278,6 @@ _SENTENCE_END_RE = re.compile(r"(?:[。！？!?…]+|\.{1,3}(?=\s|$|[”’\"）
 _FIRST_COMMA_RE = re.compile(r"，|(?<!\d),(?!\d)")
 
 
-def auto_event_hint() -> str:
-    """Canonical Chinese event list shown to the automatic director."""
-    return " ".join(AUTO_EVENTS)
-
-
 def canonical_auto_event(tag: str) -> str:
     raw = str(tag or "").strip()
     raw = _CANONICAL_EVENTS.get(raw.lower(), raw.lower())
